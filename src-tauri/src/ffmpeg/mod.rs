@@ -370,17 +370,20 @@ impl FFmpegManager {
 
         let duration_ms = start_time.elapsed().as_millis() as f64;
 
-        match result {
+        let outcome = match result {
             OperationResult::Success(_) => {
                 stats.total_completed += 1;
+                "completed"
             }
             OperationResult::Timeout => {
                 stats.total_timeouts += 1;
+                "timed out"
             }
             OperationResult::Error(_) => {
                 stats.total_failed += 1;
+                "failed"
             }
-        }
+        };
 
         // Update average operation time
         let total_ops = stats.total_completed + stats.total_failed + stats.total_timeouts;
@@ -390,12 +393,7 @@ impl FFmpegManager {
                     / total_ops as f64;
         }
 
-        println!(
-            "FFmpegManager: Cleaned up operation {} ({:?}) in {:.2}ms",
-            operation_id,
-            result,
-            start_time.elapsed().as_millis()
-        );
+        println!("FFmpegManager: Operation {operation_id} {outcome} in {duration_ms:.2}ms");
     }
 
     /// Process the next operation in the queue

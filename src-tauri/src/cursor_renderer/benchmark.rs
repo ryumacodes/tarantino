@@ -37,7 +37,11 @@ fn ten_minute_cursor_profile() {
         );
         let elapsed = start.elapsed();
         let mut checksum = 0xcbf29ce484222325_u64;
-        for state in &states {
+        for (index, state) in states.iter().enumerate() {
+            // This fixture presses every two seconds and each ripple lasts one second.
+            let ticks = index % 240;
+            let progress = if ticks <= 120 { ticks as f32 / 120.0 } else { 0.0 };
+            assert!((state.ripple_progress - progress).abs() < 1e-6);
             for value in [
                 state.x,
                 state.y,
@@ -61,9 +65,9 @@ fn ten_minute_cursor_profile() {
         assert_eq!(
             checksum,
             if trails {
-                0xaa6efac2db0c4bae
+                0x1eaef20fd70d737a
             } else {
-                0xa4159bd820983646
+                0x65a0cc1854de1fbe
             }
         );
         let mut allocations = std::collections::HashSet::new();

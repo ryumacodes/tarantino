@@ -13,8 +13,8 @@ pub fn build_gpu_config(
 
     let padding_x = visual_effects::content_inset(out_w,out_h,visual.and_then(|v|v.padding).unwrap_or(0.0));
     let padding_y = padding_x;
-    let content_w = out_w - 2 * padding_x;
-    let content_h = out_h - 2 * padding_y;
+    let content_w = f64::from(out_w) - 2.0 * padding_x;
+    let content_h = f64::from(out_h) - 2.0 * padding_y;
 
     let bg_hex = visual
         .and_then(resolve_background_color)
@@ -119,8 +119,9 @@ pub fn build_gpu_config(
         content_offset_y: padding_y,
         input_width: input_w,
         input_height: input_h,
-        source_size: [input_w, input_h],
+        source_size: [input_w.round().max(1.0) as u32, input_h.round().max(1.0) as u32],
         source_texture_size: None, source_origin: [0,0],
+        source_crop_width: 1.0,
         source_uv: [0.0, 0.0, 1.0, 1.0],
         input_offset_x: input_off_x,
         input_offset_y: input_off_y,
@@ -152,126 +153,43 @@ pub fn build_gpu_config(
 }
 
 /// Geometry only: shared by compositing and camera activity grouping.
-pub(crate) fn input_layout(settings: &types::ExportSettings, source_width: Option<f64>,
-    source_height: Option<f64>, content_w: u32, content_h: u32) -> (u32,u32,u32,u32) {
-    let visual = settings.visual_settings.as_ref();
-    let is_window_mode = settings.capture_mode.as_deref() == Some("window");
-    let is_focus_window = visual.and_then(|v| v.window_layout_mode.as_deref()).unwrap_or("focus") == "focus";
-        if let (Some(sw), Some(sh)) = (source_width, source_height) {
-            if sw > 0.0 && sh > 0.0 {
-                if is_window_mode && is_focus_window {
-                    let src_aspect = sw as f64 / sh as f64;
-                    let cnt_aspect = content_w as f64 / content_h as f64;
-                    let (mut iw, mut ih) = if (src_aspect - cnt_aspect).abs() < 0.01 {
-                        (content_w, content_h)
-                    } else if src_aspect > cnt_aspect {
-                        (content_w, (content_w as f64 / src_aspect).round() as u32)
-                    } else {
-                        ((content_h as f64 * src_aspect).round() as u32, content_h)
-                    };
-                    iw = iw - (iw % 2);
-                    ih = ih - (ih % 2);
-                    let ox = (content_w - iw) / 2;
-                    let oy = (content_h - ih) / 2;
-                    (iw, ih, ox, oy)
-                } else if is_window_mode {
-                    if let (Some(screen_w), Some(screen_h), Some(window_w), Some(window_h)) = (
-                        settings.screen_width,
-                        settings.screen_height,
-                        settings.window_width,
-                        settings.window_height,
-                    ) {
-                        if screen_w > 0 && screen_h > 0 && window_w > 0 && window_h > 0 {
-                            proportional_window_input(
-                                screen_w, screen_h, window_w, window_h, content_w, content_h,
-                            )
-                        } else {
-                            aspect_fit_input(sw, sh, content_w, content_h)
-                        }
-                    } else {
-                        aspect_fit_input(sw, sh, content_w, content_h)
-                    }
-                } else {
-                    aspect_fit_input(sw, sh, content_w, content_h)
-                }
-            } else {
-                (content_w, content_h, 0, 0)
-            }
-        } else {
-            // No source dims — fallback: input == content
-            (content_w, content_h, 0, 0)
-        }
-}
-
-fn aspect_fit_input(
-    source_w: f64,
-    source_h: f64,
-    content_w: u32,
-    content_h: u32,
-) -> (u32, u32, u32, u32) {
-    let src_aspect = source_w as f64 / source_h as f64;
-    let cnt_aspect = content_w as f64 / content_h as f64;
-    let (mut input_w, mut input_h) = if (src_aspect - cnt_aspect).abs() < 0.01 {
-        (content_w, content_h)
-    } else if src_aspect > cnt_aspect {
-        (content_w, (content_w as f64 / src_aspect).round() as u32)
-    } else {
-        ((content_h as f64 * src_aspect).round() as u32, content_h)
-    };
-    input_w = (input_w.min(content_w).max(2)) & !1;
-    input_h = (input_h.min(content_h).max(2)) & !1;
-    let offset_x = (content_w - input_w) / 2;
-    let offset_y = (content_h - input_h) / 2;
-    (input_w, input_h, offset_x, offset_y)
-}
-
-fn proportional_window_input(
-    screen_w: u32,
-    screen_h: u32,
-    window_w: u32,
-    window_h: u32,
-    content_w: u32,
-    content_h: u32,
-) -> (u32, u32, u32, u32) {
-    // Match preview Desktop mode: aspect-fit a virtual host display into the
-    // content area, then size the selected window by its real proportion of it.
-    let desktop_scale =
-        (content_w as f64 / screen_w as f64).min(content_h as f64 / screen_h as f64);
-    let mut input_w = (window_w as f64 * desktop_scale).round() as u32;
-    let mut input_h = (window_h as f64 * desktop_scale).round() as u32;
-    input_w = (input_w.min(content_w).max(2)) & !1;
-    input_h = (input_h.min(content_h).max(2)) & !1;
-    let offset_x = (content_w - input_w) / 2;
-    let offset_y = (content_h - input_h) / 2;
-    (input_w, input_h, offset_x, offset_y)
+fn input_layout(settings: &types::ExportSettings, source_width: Option<f64>, source_height: Option<f64>,
+    content_w: f64, content_h: f64) -> (f64, f64, f64, f64) {
+    let content = (content_w, content_h);
+    let (width, height) = source_width.zip(source_height)
+        .map_or(content, |source| visual_effects::footage_size(settings, source, content));
+    (width, height, (content_w - width) / 2.0, (content_h - height) / 2.0)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{aspect_fit_input, proportional_window_input};
-
+    use super::*;
     #[test]
-    fn portrait_and_padded_square_layouts_match_preview_geometry() {
-        assert_eq!(aspect_fit_input(1920.0, 1080.0, 608, 1080), (608, 342, 0, 369));
-        assert_eq!(aspect_fit_input(1920.0, 1080.0, 800, 800), (800, 450, 0, 175));
+    fn padded_window_retains_fractional_footage_bounds() {
+        for (w, h, left, top) in [(1118,720,159.5547850208044,102.85714285714283),
+            (1678,1080,239.8321775312067,154.28571428571428)] {
+            let settings = serde_json::from_value(serde_json::json!({
+                "resolution":{"width":w,"height":h},"capture_mode":"window","visual_settings":{"padding":20}
+            })).unwrap();
+            let config = build_gpu_config(&settings, Some(1280), Some(824));
+            assert!((config.content_offset_x + config.input_offset_x - left).abs() < 1e-9);
+            assert!((config.content_offset_y + config.input_offset_y - top).abs() < 1e-9);
+        }
     }
 
     #[test]
-    fn desktop_layout_preserves_window_proportion_within_host_display() {
-        let layout = proportional_window_input(1470, 956, 874, 709, 1920, 1080);
-
-        assert_eq!(layout, (986, 800, 467, 140));
-    }
-
-    #[test]
-    fn desktop_layout_uses_selected_canvas_as_the_outer_bounds() {
-        let (width, height, offset_x, offset_y) =
-            proportional_window_input(1470, 956, 1180, 710, 1920, 1080);
-
-        assert!(width < 1920);
-        assert!(height < 1080);
-        assert_eq!(offset_x, (1920 - width) / 2);
-        assert_eq!(offset_y, (1080 - height) / 2);
+    fn padded_portrait_and_desktop_window_keep_their_source_proportions() {
+        let settings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(input_layout(&settings, Some(1920.0), Some(1080.0), 608.0, 1080.0),
+            (608.0,342.0,0.0,369.0));
+        let desktop = serde_json::from_value(serde_json::json!({
+            "capture_mode":"window","visual_settings":{"window_layout_mode":"desktop"},
+            "screen_width":1470,"screen_height":956,"window_width":874,"window_height":709
+        })).unwrap();
+        let (w,h,x,y) = input_layout(&desktop, Some(1748.0), Some(1418.0), 1920.0,1080.0);
+        assert!((w - 874.0*1080.0/956.0).abs() < 1e-9);
+        assert!((h - 709.0*1080.0/956.0).abs() < 1e-9);
+        assert_eq!((x,y),((1920.0-w)/2.0,(1080.0-h)/2.0));
     }
 }
 

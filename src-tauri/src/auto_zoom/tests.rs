@@ -572,7 +572,7 @@ fn create_test_session(mouse_events: Vec<EnhancedMouseEvent>, duration_ms: u64) 
 
 #[test]
 fn long_selection_bridges_release_range_but_stationary_hold_does_not() {
-    for (moved,released,end) in [(true,true,11000),(true,false,12000),(false,true,3500)] {
+    for (moved,released,end) in [(true,true,10500),(true,false,12000),(false,true,3500)] {
         let press=create_test_mouse_event(1000,100.0,100.0);
         let mut movement=create_test_mouse_event(6000,if moved {600.0}else{100.0},100.0);
         movement.base.event_type=crate::input::MouseEventType::Move;
@@ -606,7 +606,7 @@ fn closely_spaced_selection_press_extends_the_existing_zoom() {
         let session = create_test_session(vec![first,first_release,second,movement,release],12000);
         let analysis = ZoomProcessor::with_default_config().analyze_session(&session,&[]).unwrap();
         assert_eq!(analysis.zoom_blocks.len(),if inside {1}else{2});
-        assert_eq!(analysis.zoom_blocks[0].end_time,if inside {11000}else{3550});
+        assert_eq!(analysis.zoom_blocks[0].end_time,if inside {10500}else{3550});
         if !inside { assert_eq!(analysis.zoom_blocks[1].start_time,7700); }
     }
 }
@@ -652,3 +652,6 @@ fn releases_extend_ranges_without_counting_as_additional_clicks() {
         assert_eq!(block.centers.iter().map(|c|c.time).collect::<Vec<_>>(),[2000,2100]);
     }
 }
+
+#[path = "drag_range_tests.rs"]
+mod drag_range_tests;

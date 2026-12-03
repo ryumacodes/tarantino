@@ -92,8 +92,10 @@ fn build_macos_backend() {
 
     // Link macOS frameworks
     println!("cargo:rerun-if-changed=src/commands/video/native_frame.mm");
+    println!("cargo:rerun-if-changed=src/commands/video/packet_window.mm");
     cc::Build::new()
         .file("src/commands/video/native_frame.mm")
+        .file("src/commands/video/packet_window.mm")
         .flag("-std=c++17")
         .flag("-ObjC++")
         .flag("-fobjc-arc")

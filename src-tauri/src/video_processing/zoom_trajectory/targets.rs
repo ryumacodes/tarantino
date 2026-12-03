@@ -22,7 +22,7 @@ pub(crate) fn prepare(block: &ZoomBlock, events: &[CursorEvent]) -> Vec<Target> 
 
 pub(crate) fn prepare_in_viewport(block: &ZoomBlock, events: &[CursorEvent], viewport: CameraViewport,
     activity: Option<CameraActivity<'_>>) -> Vec<Target> {
-    if block.is_manual || block.kind.as_deref() == Some("typing") {
+    if !block.follows_pointer() {
         return Vec::new();
     }
     if let Some(input)=activity.and_then(|input|input.prepared.map(|track|(track,input.smooth))) {

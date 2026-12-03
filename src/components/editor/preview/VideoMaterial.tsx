@@ -1,4 +1,9 @@
-import { useThree } from '@react-three/fiber';
+import { LINUX_NATIVE_VIDEO_READY_EVENT } from './LinuxNativeVideoOverlay';
+export { LinuxNativeVideoOverlay } from './LinuxNativeVideoOverlay';
+import { usePreparedPicture, type PreparedPictureRef } from './playback/usePreparedPicture';
+import { previewPlaybackStart } from '../../../utils/timeline/playbackStart';
+import { createEditedAudioPreview } from '../../../utils/audio/editedAudioPreview';
+import { useFrame, useThree } from '@react-three/fiber';
 import { observeDecodedFrame } from './previewRedrawEvents';
 import { startPreviewMediaSync } from './previewMediaLoop';
 import { useShallow } from 'zustand/react/shallow';
@@ -9,7 +14,7 @@ import type { SourceCrop } from '../../../utils/sourceCrop';
 import { useSourceCropTexture } from './hooks/useSourceCropTexture';
 import { usePausedFrameRecovery } from './hooks/usePausedFrameRecovery';
 import { resolveSourceCrop } from '../../../utils/sourceCrop';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useVideoTexture } from '@react-three/drei';
 import * as THREE from 'three';
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
@@ -17,11 +22,24 @@ import { useEditorStore } from '../../../stores/editor';
 import { previewSample } from '../../../utils/timeline/previewTimeline';
 import { createMediaSynchronizer } from '../../../utils/timeline/syncMedia';
 import { createPreviewAudio, type PreviewAudioTrack } from '../../../utils/audio/previewAudio';
-import { isLinuxRuntime } from '../../../utils/platform';
+import { isMacRuntime, isLinuxRuntime } from '../../../utils/platform';
+
+import type { CutPresentation } from '../../../utils/timeline/cutPresentation';
+
+import type { CursorEffectImpl } from './CursorEffect';
 
 interface VideoMaterialProps {
+  cursorEffectRef?: React.MutableRefObject<CursorEffectImpl|null>;
+  cut: CutPresentation;
+  preparedPicture: PreparedPictureRef;
+  presentationRef: React.RefObject<{ sample?: ReturnType<typeof previewSample> }>;
+  mipLimit?: (width:number,height:number)=>number|undefined;
   viewRef?: React.MutableRefObject<SourceCrop>;
   videoUrl: string;
+  originalFile: string;
+  previewFile?: string;
+  firstVideoTimeMs: number;
+  axisReflection: boolean;
   isPlaying: boolean;
   cornerRadius?: number;
   cornerRadiusRatio?: number;
@@ -34,10 +52,6 @@ interface VideoMaterialProps {
 // Compatibility fallback for recordings made before native window silhouette
 // sidecars were introduced.
 const MACOS_WINDOW_CORNER_RADIUS_RATIO = 0.022;
-const LINUX_NATIVE_VIDEO_READY_EVENT = 'tarantino-linux-native-video-ready';
-const LINUX_PREVIEW_FPS = 30;
-const LINUX_PREVIEW_BATCH_SIZE = 60;
-
 const nativeVideoFrameHasPixels = (video: HTMLVideoElement): boolean => {
   if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || video.videoWidth === 0) return false;
   try {
@@ -57,19 +71,40 @@ const nativeVideoFrameHasPixels = (video: HTMLVideoElement): boolean => {
   return false;
 };
 
+function playheadSourceSeconds(firstVideoTimeMs: number) {
+  const state = useEditorStore.getState();
+  const sourceTime = previewSample(state, state.currentTime).sourceTime ?? 0;
+  return Math.max(firstVideoTimeMs, sourceTime) / 1000;
+}
+
 export const VideoMaterial: React.FC<VideoMaterialProps> = ({
+  cut,
+  preparedPicture,
+  presentationRef,
+  cursorEffectRef,
   videoUrl,
+  originalFile,
+  previewFile,
+  firstVideoTimeMs,
+  axisReflection,
   isPlaying,
   cornerRadius = 0,
   cornerRadiusRatio,
   temporalMaskRef,
   aspectRatio = 16/9,
   cleanupWindowCorners = false,
+  mipLimit,
   suppressTimeUpdates = false,
   viewRef,
 }) => {
   const invalidate = useThree(state => state.invalidate);
+  // Set the media element's initial position before metadata arrives. Otherwise
+  // WebKit can upload source frame zero while the edited seek is pending.
+  const initialPosition = useMemo(() => isMacRuntime
+    ? { currentTime: playheadSourceSeconds(firstVideoTimeMs) }
+    : {}, [videoUrl, firstVideoTimeMs]);
   const texture = useVideoTexture(videoUrl, {
+    ...initialPosition,
     unsuspend: 'loadedmetadata',
     muted: true,
     loop: false,
@@ -79,14 +114,39 @@ export const VideoMaterial: React.FC<VideoMaterialProps> = ({
     start: false,
   });
 
-  const recoveredFrame = usePausedFrameRecovery(texture.image as HTMLVideoElement);
+  const rippleEnabled = useEditorStore(state => state.visualSettings.clickEffect === 'ripple');
+  const recoveredFrame = usePausedFrameRecovery(texture.image as HTMLVideoElement, cut, originalFile, previewFile);
+  const { setCurrentTime, setDuration, duration, videoFilePath, hasMicrophone, hasSystemAudio, audioSettings } =
+    useEditorStore(useShallow(selectVideoMaterialInputs));
+  const clips = useEditorStore(state => state.clips);
+  const [audioFallback, setAudioFallback] = useState<string | null>(null);
+  const pagedAudioEnabled = isMacRuntime && !!videoFilePath && videoFilePath !== audioFallback && (hasMicrophone || hasSystemAudio);
+  const editedAudio = useRef<ReturnType<typeof createEditedAudioPreview> | null>(null);
+  useEffect(() => {
+    if (!pagedAudioEnabled || !videoFilePath) return;
+    const fallback = (error: unknown) => {
+      console.error('Could not prepare edited preview audio:', error);
+      setAudioFallback(videoFilePath);
+    };
+    try {
+      const playback = createEditedAudioPreview(videoFilePath, hasMicrophone, hasSystemAudio, fallback);
+      editedAudio.current = playback;
+      return () => { playback.dispose(); editedAudio.current = null; };
+    } catch (error) { fallback(error); }
+  }, [pagedAudioEnabled, videoFilePath, hasMicrophone, hasSystemAudio]);
+  useFrame(() => editedAudio.current?.present(preparedPicture.current?.timelineMs), -99);
+  const directMic = useMemo(() => !pagedAudioEnabled && isMacRuntime && hasMicrophone && !audioSettings.noiseGate
+    && audioSettings.micGain <= 0 && clips.every(clip => (clip.micVolume ?? 1) <= 1),
+    [pagedAudioEnabled, hasMicrophone, audioSettings.noiseGate, audioSettings.micGain, clips]);
+  const directSystem = useMemo(() => !pagedAudioEnabled && isMacRuntime && hasSystemAudio && audioSettings.systemGain <= 0
+    && clips.every(clip => (clip.systemVolume ?? 1) <= 1), [pagedAudioEnabled, hasSystemAudio, audioSettings.systemGain, clips]);
   const sourceTexture = recoveredFrame ?? texture;
-  const cropRect = useSourceCropTexture(sourceTexture,viewRef);
-  const maskedMaterial=useMaskPreview(sourceTexture,viewRef);
+  const gap = usePreparedPicture(preparedPicture,firstVideoTimeMs,cut,previewFile);
+  const cropRect = useSourceCropTexture(sourceTexture,viewRef,preparedPicture);
+  const maskedMaterial=useMaskPreview(sourceTexture,viewRef,mipLimit,cursorEffectRef,presentationRef,
+    axisReflection && sourceTexture === texture, preparedPicture, gap);
   const audioRefs = useRef<HTMLAudioElement[]>([]);
   const audioGraph = useRef<ReturnType<typeof createPreviewAudio> | null>(null);
-  const { setCurrentTime, setDuration, duration, videoFilePath, hasMicrophone, hasSystemAudio, audioSettings, gap } =
-    useEditorStore(useShallow(selectVideoMaterialInputs));
   const [alphaMask, setAlphaMask] = useState<THREE.Texture | null>(null);
   const [warmedTexture, setWarmedTexture] = useState<THREE.VideoTexture | null>(null);
   const videoWarmedUp = warmedTexture === texture;
@@ -200,13 +260,23 @@ export const VideoMaterial: React.FC<VideoMaterialProps> = ({
 
   const videoElement = texture.image as HTMLVideoElement;
   useEffect(() => {
+    // Older projects can store encoded dimensions for a quarter-turned recording.
+    const state = useEditorStore.getState();
+    const { videoWidth: width, videoHeight: height } = videoElement;
+    if (width > 0 && height > 0 && width !== height && state.videoWidth === height &&
+        state.videoHeight === width && state.videoFilePath === originalFile) {
+      useEditorStore.setState({ videoWidth: width, videoHeight: height });
+    }
+  }, [videoElement, originalFile]);
+  useEffect(() => {
     // A paused seek can finish after the previous texture upload. Refresh from
     // the decoded frame, including the initial seek back to the first frame.
-    return observeDecodedFrame(videoElement, () => {
+    const stop = observeDecodedFrame(videoElement, () => {
       texture.needsUpdate = true;
       invalidate(2);
-    });
-  }, [texture, videoElement, invalidate]);
+    }, isMacRuntime ? cut.picture : undefined);
+    return () => { stop(); cut.reset(); };
+  }, [texture, videoElement, invalidate, cut]);
 
   useEffect(() => {
     if (!isLinuxRuntime || !videoElement) return;
@@ -244,33 +314,36 @@ export const VideoMaterial: React.FC<VideoMaterialProps> = ({
       }
     });
 
+    const playheadSourceTime = () => Math.min(playheadSourceSeconds(firstVideoTimeMs), videoElement.duration || 0);
+
     const warmUpVideoTexture = async () => {
       setWarmedTexture(null);
       try {
-        // Subscribe before play resolves: WebKit can deliver its first frame
-        // before the play promise settles.
-        const firstFrame = waitForVideoFrame();
-        await videoElement.play();
-        await firstFrame;
+        // Start decoding at the edited playhead when opening a trimmed recording.
+        const initialTime = playheadSourceTime();
+        if (isMacRuntime && Number.isFinite(initialTime) && videoElement.currentTime !== initialTime) {
+          videoElement.currentTime = initialTime;
+        }
+        // Playing an already decoded, parked frame can make WebKit resume ahead of the playhead.
+        if (!isMacRuntime || videoElement.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || videoElement.seeking) {
+          const firstFrame = waitForVideoFrame();
+          await videoElement.play();
+          await firstFrame;
+        }
       } catch (error) {
         console.warn('Video texture warm-up failed:', error);
       }
 
       if (cancelled) return;
 
-      const playback = useEditorStore.getState();
-      const targetTime = Math.max(
-        0,
-        Math.min((previewSample(playback, playback.currentTime).sourceTime ?? 0) / 1000, videoElement.duration || 0)
-      );
-      if (Number.isFinite(targetTime)) {
+      const targetTime = playheadSourceTime();
+      // Park before seeking so a warm-up picture cannot advance past the seek.
+      if (!useEditorStore.getState().isPlaying) videoElement.pause();
+      if (Number.isFinite(targetTime) && videoElement.currentTime !== targetTime) {
         videoElement.currentTime = targetTime;
       }
       texture.needsUpdate = true;
 
-      if (!playback.isPlaying) {
-        videoElement.pause();
-      }
       setWarmedTexture(texture);
     };
 
@@ -282,7 +355,7 @@ export const VideoMaterial: React.FC<VideoMaterialProps> = ({
         videoElement.cancelVideoFrameCallback(frameCallbackId);
       }
     };
-  }, [texture, videoElement]);
+  }, [texture, videoElement, firstVideoTimeMs]);
 
   useEffect(() => {
     if (videoElement) {
@@ -323,7 +396,7 @@ export const VideoMaterial: React.FC<VideoMaterialProps> = ({
       audio.src = '';
     });
 
-    if (!videoFilePath) {
+    if (!videoFilePath || pagedAudioEnabled) {
       audioRefs.current = [];
       return;
     }
@@ -344,6 +417,7 @@ export const VideoMaterial: React.FC<VideoMaterialProps> = ({
     if (audioRefs.current.length) {
       const tracks: PreviewAudioTrack[] = audioRefs.current.map((element, index) => ({
         element, kind: hasMicrophone && index === 0 ? 'microphone' : 'system',
+        direct: hasMicrophone && index === 0 ? directMic : directSystem,
       }));
       try {
         const graph = createPreviewAudio(tracks, useEditorStore.getState().audioSettings);
@@ -365,7 +439,7 @@ export const VideoMaterial: React.FC<VideoMaterialProps> = ({
       });
       audioRefs.current = [];
     };
-  }, [videoFilePath, hasMicrophone, hasSystemAudio]);
+  }, [videoFilePath, hasMicrophone, hasSystemAudio, directMic, directSystem, pagedAudioEnabled]);
 
   useEffect(() => {
     audioGraph.current?.update(audioSettings);
@@ -384,38 +458,45 @@ export const VideoMaterial: React.FC<VideoMaterialProps> = ({
       document.removeEventListener('pointerdown', updatePlayback);
       document.removeEventListener('keydown', updatePlayback);
     };
-  }, [isPlaying, hasMicrophone, hasSystemAudio, videoFilePath]);
+  }, [isPlaying, hasMicrophone, hasSystemAudio, videoFilePath, directMic, directSystem, pagedAudioEnabled]);
 
   useEffect(() => {
     if (!videoElement || !videoWarmedUp) return;
-    const syncVideo = createMediaSynchronizer(videoElement, error => console.error('Preview playback failed:', error));
+    const syncVideo = createMediaSynchronizer(videoElement, error => {
+      previewPlaybackStart.failed(videoElement);
+      console.error('Preview playback failed:', error);
+    });
     const audioSync = new Map<HTMLAudioElement, ReturnType<typeof createMediaSynchronizer>>();
     const sync = () => {
       const state = useEditorStore.getState();
       const mapped = previewSample(state, state.currentTime);
+      // A WebKit seek into an empty edit can retain the last displayed frame.
+      // Prepare the first real sample while the material is still black.
+      const opening = mapped.sourceTime !== null && mapped.sourceTime < firstVideoTimeMs;
+      syncVideo(opening ? { ...mapped, sourceTime: firstVideoTimeMs } : mapped,
+        state.isPlaying && !opening && !previewPlaybackStart.parking(state.playbackRevision), false, state.playbackRevision);
       audioGraph.current?.setClipVolumes(mapped.micVolume, mapped.systemVolume);
-      syncVideo(mapped, state.isPlaying, false, state.playbackRevision);
       for (const audio of audioRefs.current) {
         let controller = audioSync.get(audio);
         if (!controller) {
           controller = createMediaSynchronizer(audio, error => console.error('Audio preview failed:', error));
           audioSync.set(audio, controller);
         }
-        controller(mapped, state.isPlaying, true, state.playbackRevision);
+        controller(mapped, state.isPlaying && !previewPlaybackStart.waiting(state.playbackRevision), true, state.playbackRevision);
       }
     };
+    const unregister = isMacRuntime && videoFilePath
+      ? previewPlaybackStart.register(videoElement, videoFilePath, firstVideoTimeMs, { audio: audioRefs.current, sync })
+      : undefined;
     const stop = startPreviewMediaSync(sync, [videoElement, ...audioRefs.current]);
-    return () => { stop(); videoElement.pause(); audioRefs.current.forEach(a => a.pause()); };
-  }, [videoElement, videoWarmedUp, suppressTimeUpdates, videoFilePath, hasMicrophone, hasSystemAudio]);
+    return () => { unregister?.(); stop(); videoElement.pause(); audioRefs.current.forEach(audio => audio.pause()); };
+  }, [videoElement, videoWarmedUp, suppressTimeUpdates, videoFilePath, hasMicrophone, hasSystemAudio, firstVideoTimeMs, directMic, directSystem, pagedAudioEnabled]);
 
-  const previewTexture = gap ? null : sourceTexture;
-  const previewColor = gap ? "black" : "white";
   if (alphaMask) {
     return (
       <meshBasicMaterial
         ref={maskedMaterial}
-        map={previewTexture}
-        color={previewColor}
+        map={sourceTexture}
         alphaMap={alphaMask}
         transparent
         alphaTest={0.01}
@@ -424,218 +505,7 @@ export const VideoMaterial: React.FC<VideoMaterialProps> = ({
       />
     );
   }
-  return <meshBasicMaterial ref={maskedMaterial} map={previewTexture} color={previewColor} toneMapped={false} side={THREE.DoubleSide} />;
-};
-
-interface LinuxNativeVideoOverlayProps {
-  viewRef?: React.MutableRefObject<SourceCrop>;
-  isPlaying: boolean;
-  onEnabledChange: (enabled: boolean) => void;
-}
-
-export const LinuxNativeVideoOverlay: React.FC<LinuxNativeVideoOverlayProps> = ({
-  isPlaying,
-  onEnabledChange,
-  viewRef,
-}) => {
-  const invalidate = useThree(state => state.invalidate);
-  const {
-    currentTime,
-    duration,
-    videoFilePath,
-    setCurrentTime,
-    setIsPlaying,
-  } = useEditorStore();
-  const [enabled, setEnabled] = useState(false);
-  const [canvasTexture, setCanvasTexture] = useState<THREE.CanvasTexture | null>(null);
-  useSourceCropTexture(canvasTexture,viewRef);
-  const maskedMaterial=useMaskPreview(canvasTexture,viewRef);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const requestFrameRef = useRef<((timeMs: number) => void) | null>(null);
-
-  useEffect(() => {
-    onEnabledChange(enabled);
-    return () => onEnabledChange(false);
-  }, [enabled, onEnabledChange]);
-
-  useEffect(() => {
-    let cancelled = false;
-    let nativeReady = false;
-    let vmFallbackRequired = false;
-    let watchdog: number | undefined;
-
-    const handleNativeReady = () => {
-      nativeReady = true;
-      if (!vmFallbackRequired) setEnabled(false);
-    };
-    const armFallback = () => {
-      watchdog = window.setTimeout(() => {
-        if (!cancelled && !nativeReady) setEnabled(true);
-      }, 2000);
-    };
-    window.addEventListener(LINUX_NATIVE_VIDEO_READY_EVENT, handleNativeReady);
-
-    void invoke<boolean>('linux_native_preview_required')
-      .then((required) => {
-        if (cancelled) return;
-        vmFallbackRequired = required;
-        if (required) {
-          setEnabled(true);
-          return;
-        }
-        armFallback();
-      })
-      .catch(armFallback);
-    return () => {
-      cancelled = true;
-      if (watchdog !== undefined) window.clearTimeout(watchdog);
-      window.removeEventListener(LINUX_NATIVE_VIDEO_READY_EVENT, handleNativeReady);
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!enabled || !videoFilePath) return;
-
-    let cancelled = false;
-    let animationFrameId = 0;
-    let inFlight = false;
-    let queuedBucket: number | null = null;
-    let lastRequestedBucket = -1;
-    let drawRequest = 0;
-    const frameCache = new Map<number, string>();
-    const canvas = document.createElement('canvas');
-    canvas.width = 2;
-    canvas.height = 2;
-    const context = canvas.getContext('2d', { alpha: false });
-    if (!context) return;
-
-    // Allocate the texture after decoding; GPU texture storage cannot grow.
-    let texture: THREE.CanvasTexture | null = null;
-
-    const video = document.createElement('video');
-    video.src = convertFileSrc(videoFilePath);
-    video.muted = true;
-    video.preload = 'metadata';
-    video.playsInline = true;
-    videoRef.current = video;
-
-    const drawFrame = (dataUrl: string) => {
-      const request = ++drawRequest;
-      const image = new Image();
-      image.onload = () => {
-        if (cancelled || request !== drawRequest) return;
-        const width = Math.max(2, image.naturalWidth);
-        const height = Math.max(2, image.naturalHeight);
-        const resized = canvas.width !== width || canvas.height !== height;
-        if (resized) {
-          canvas.width = width;
-          canvas.height = height;
-        }
-        context.drawImage(image, 0, 0, canvas.width, canvas.height);
-        if (!texture || resized) {
-          texture?.dispose();
-          texture = new THREE.CanvasTexture(canvas);
-          texture.colorSpace = THREE.SRGBColorSpace;
-          texture.minFilter = THREE.LinearFilter;
-          texture.magFilter = THREE.LinearFilter;
-          setCanvasTexture(texture);
-        }
-        texture.needsUpdate = true;
-        invalidate(2);
-      };
-      image.src = dataUrl;
-    };
-
-    const requestBucket = async (bucket: number, prefetchOnly = false) => {
-      if (cancelled || (!prefetchOnly && bucket === lastRequestedBucket)) return;
-      const cached = frameCache.get(bucket);
-      if (cached) {
-        if (!prefetchOnly) {
-          lastRequestedBucket = bucket;
-          drawFrame(cached);
-          // Prefetch the next batch to avoid pauses at cache boundaries.
-          const nextBatch = (Math.floor(bucket / LINUX_PREVIEW_BATCH_SIZE) + 1) * LINUX_PREVIEW_BATCH_SIZE;
-          if (useEditorStore.getState().isPlaying && !inFlight
-              && nextBatch < Math.ceil(duration * LINUX_PREVIEW_FPS / 1000)
-              && !frameCache.has(nextBatch)) {
-            void requestBucket(nextBatch, true);
-          }
-        }
-        return;
-      }
-      if (inFlight) {
-        if (!prefetchOnly) queuedBucket = bucket;
-        return;
-      }
-      if (!prefetchOnly) lastRequestedBucket = bucket;
-      inFlight = true;
-      try {
-        const batchStart = Math.floor(bucket / LINUX_PREVIEW_BATCH_SIZE) * LINUX_PREVIEW_BATCH_SIZE;
-        const dataUrls = await invoke<string[]>('extract_video_preview_frames', {
-          videoPath: videoFilePath,
-          startBucket: batchStart,
-          frameCount: LINUX_PREVIEW_BATCH_SIZE,
-          previewWidth: 1280,
-        });
-        if (!cancelled) {
-          dataUrls.forEach((dataUrl, index) => frameCache.set(batchStart + index, dataUrl));
-          while (frameCache.size > 120) {
-            const [oldestBucket] = frameCache.keys();
-            frameCache.delete(oldestBucket);
-          }
-          const requestedFrame = frameCache.get(bucket);
-          if (requestedFrame && !prefetchOnly) drawFrame(requestedFrame);
-        }
-      } catch (error) {
-        console.error('Linux native preview frame failed:', error);
-      } finally {
-        inFlight = false;
-        if (queuedBucket !== null) {
-          const nextBucket = queuedBucket;
-          queuedBucket = null;
-          void requestBucket(nextBucket);
-        }
-      }
-    };
-
-    requestFrameRef.current = (timeMs) => {
-      const lastBucket = Math.max(0, Math.ceil(duration * LINUX_PREVIEW_FPS / 1000) - 1);
-      void requestBucket(Math.min(lastBucket, Math.max(0, Math.round(timeMs * LINUX_PREVIEW_FPS / 1000))));
-    };
-    requestFrameRef.current(previewSample(useEditorStore.getState(), currentTime).sourceTime ?? 0);
-
-    const syncMedia = createMediaSynchronizer(video, error => console.error('Linux preview failed:', error));
-    const playbackLoop = () => {
-      if (cancelled) return;
-      const state = useEditorStore.getState();
-      const sample = previewSample(state, state.currentTime);
-      syncMedia(sample, state.isPlaying);
-      if (sample.sourceTime !== null) requestFrameRef.current?.(sample.sourceTime);
-      animationFrameId = requestAnimationFrame(playbackLoop);
-    };
-    playbackLoop();
-
-    return () => {
-      cancelled = true;
-      cancelAnimationFrame(animationFrameId);
-      video.pause();
-      video.removeAttribute('src');
-      video.load();
-      videoRef.current = null;
-      requestFrameRef.current = null;
-      texture?.dispose();
-      setCanvasTexture(null);
-    };
-  }, [enabled, videoFilePath, duration, setCurrentTime, setIsPlaying, invalidate]);
-
-  const gap = useEditorStore(state => previewSample(state, state.currentTime).sourceTime === null);
-  if (!enabled || !canvasTexture || gap) return null;
-  return (
-    <mesh position={[0, 0, 0.001]}>
-      <planeGeometry args={[1, 1]} />
-      <meshBasicMaterial ref={maskedMaterial} map={canvasTexture} toneMapped={false} side={THREE.DoubleSide} />
-    </mesh>
-  );
+  return <meshBasicMaterial ref={maskedMaterial} map={sourceTexture} transparent={rippleEnabled} toneMapped={false} side={THREE.DoubleSide} />;
 };
 
 export const VideoFallback: React.FC = () => (

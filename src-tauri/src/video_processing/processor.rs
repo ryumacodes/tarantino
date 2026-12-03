@@ -19,7 +19,7 @@ use super::thumbnails;
 pub struct VideoProcessor {
     pub temp_dir: PathBuf,
     // Cache for video metadata to avoid redundant FFprobe calls
-    metadata_cache: Arc<RwLock<HashMap<PathBuf, VideoInfo>>>,
+    metadata_cache: Arc<RwLock<HashMap<PathBuf, (VideoInfo, f64)>>>,
     // Cache for thumbnail paths to avoid regenerating
     thumbnail_cache: Arc<RwLock<HashMap<(PathBuf, u32, u32), Vec<PathBuf>>>>,
 }
@@ -38,15 +38,14 @@ impl VideoProcessor {
 
     /// Get information about a video file using FFprobe with caching
     pub async fn get_video_info(&self, video_path: impl AsRef<Path>) -> Result<VideoInfo> {
-        self.get_video_info_with_control(video_path.as_ref(), None)
-            .await
+        Ok(self.get_video_info_with_control(video_path.as_ref(), None).await?.0)
     }
 
-    async fn get_video_info_with_control(
+    pub(crate) async fn get_video_info_with_control(
         &self,
         video_path: &Path,
         control: Option<&super::export_control::ExportControl>,
-    ) -> Result<VideoInfo> {
+    ) -> Result<(VideoInfo, f64)> {
         if let Some(control) = control {
             control.check()?;
         }
@@ -121,11 +120,14 @@ impl VideoProcessor {
             .as_str()
             .and_then(|s| s.parse().ok())
             .unwrap_or(0.0);
-        let duration_ms = (duration_seconds * 1000.0) as u64;
+        let duration_ms = super::presentation::leading_edit(&path)
+            .map_or((duration_seconds * 1_000_000.0).round() / 1000.0, |edit| edit.duration_ms);
 
         // Parse video dimensions
         let width = video_stream["width"].as_u64().unwrap_or(1920) as u32;
         let height = video_stream["height"].as_u64().unwrap_or(1080) as u32;
+
+        let (width, height) = super::display_dimensions::dimensions(&probe_result["streams"][0], width, height);
 
         // Parse frame rate
         let fps_str = video_stream["r_frame_rate"].as_str().unwrap_or("30/1");
@@ -154,12 +156,12 @@ impl VideoProcessor {
             .to_string();
 
         // Parse frame count if available
-        let frame_count = video_stream["nb_frames"]
-            .as_str()
+        let frame_count = video_stream.get("nb_frames")
+            .and_then(|value| value.as_str())
             .and_then(|s| s.parse().ok());
 
         let video_info = VideoInfo {
-            duration_ms,
+            duration_ms: duration_ms as u64,
             width,
             height,
             fps,
@@ -171,7 +173,7 @@ impl VideoProcessor {
 
         // Cache the result for future use
         if let Ok(mut cache) = self.metadata_cache.write() {
-            cache.insert(path, video_info.clone());
+            cache.insert(path, (video_info.clone(), duration_ms));
 
             // Limit cache size to prevent excessive memory usage
             if cache.len() > 100 {
@@ -183,7 +185,7 @@ impl VideoProcessor {
             }
         }
 
-        Ok(video_info)
+        Ok((video_info, duration_ms))
     }
 
     /// Extract thumbnail frames from video for timeline scrubbing using hardware acceleration with caching
@@ -223,7 +225,7 @@ impl VideoProcessor {
 
         // Get video info
         let control = settings.cancellation.clone().unwrap_or_default();
-        let video_info = self
+        let (video_info, _) = self
             .get_video_info_with_control(input_path, Some(&control))
             .await?;
 

@@ -1,5 +1,20 @@
 use super::ZoomFrameState;
 
+impl super::GpuCompositor {
+    pub(crate) fn set_motion_blur_enabled(&mut self, enabled: bool) {
+        self.config.motion_blur_enabled = enabled;
+    }
+
+    pub(crate) fn set_camera_blur_suppressed(&mut self, suppressed: bool) {
+        self.camera_blur_suppressed = suppressed;
+    }
+
+    pub(super) fn camera_shutter(&self, camera: &ZoomFrameState) -> ([f32; 4], [f32; 4]) {
+        let (before, now) = shutter_rect(camera, self.prev_zoom_state.as_ref(), &self.config);
+        (if self.camera_blur_suppressed { now } else { before }, now)
+    }
+}
+
 // Normalized camera geometry, matching the shader's window anchors/display clamps.
 fn pose(camera: &ZoomFrameState, window: bool) -> (f64, f64, f64) {
     let scale = camera.scale;
@@ -24,7 +39,8 @@ fn pose(camera: &ZoomFrameState, window: bool) -> (f64, f64, f64) {
     (scale,offset(camera.center_x),-offset(camera.center_y))
 }
 
-pub(super) fn velocity(now: &ZoomFrameState, previous: Option<&ZoomFrameState>,
+#[cfg(test)]
+fn velocity(now: &ZoomFrameState, previous: Option<&ZoomFrameState>,
     window: bool, fps: f64) -> (f32,f32,f32) {
     let Some(previous) = previous else { return (0.0,0.0,0.0); };
     let (scale,x,y) = pose(now,window);
@@ -85,8 +101,8 @@ mod tests {
             "visual_settings":{"padding":0}
         })).unwrap();
         let mut config = super::super::build_gpu_config_with_webcam(&settings, &None, Some(1000), Some(800));
-        config.input_width = 1000;
-        config.input_height = 800;
+        config.input_width = 1000.0;
+        config.input_height = 800.0;
         config.window_mode = false;
         let old = camera(2.0, 0.5, 0.5);
         let mut now = camera(2.0, 0.51, 0.5);
@@ -100,10 +116,69 @@ mod tests {
         now.rect = Some([0.003, 0.005, 1.0, 1.0]);
         assert!((detail_motion(&now, Some(&old), &config) - 5.0).abs() < 1e-9);
     }
+
+    #[test]
+    fn display_shutter_ignores_window_rectangles_and_keeps_edge_clamps() {
+        let settings = serde_json::from_value(serde_json::json!({
+            "resolution":{"width":1000,"height":800},"visual_settings":{"padding":0}
+        })).unwrap();
+        let mut config = super::super::build_gpu_config_with_webcam(&settings,&None,Some(1000),Some(800));
+        config.window_mode=false;
+        config.motion_blur_enabled=true;
+        config.motion_blur_pan_intensity=1.0;
+        config.motion_blur_zoom_intensity=1.0;
+        for center in [0.05,0.5,0.95] {
+            let now=camera(2.0,center,0.5);
+            let before=camera(1.8,center-0.01,0.5);
+            let with_rect=ZoomFrameState{rect:Some([-0.7,-0.4,2.4,1.7]),..now.clone()};
+            let old_rect=ZoomFrameState{rect:Some([-0.5,-0.3,2.2,1.6]),..before.clone()};
+            assert_eq!(window_rect(&now,&config),window_rect(&with_rect,&config));
+            assert_eq!(shutter_rect(&now,Some(&before),&config),shutter_rect(&with_rect,Some(&old_rect),&config));
+        }
+        config.window_mode=true;
+        let rect=ZoomFrameState{rect:Some([-0.7,-0.4,2.4,1.7]),..camera(2.0,0.05,0.5)};
+        assert_eq!(window_rect(&rect,&config),[500.0,360.0,2400.0,1360.0]);
+    }
+
+    #[test]
+    #[ignore = "native GPU; display zoom metadata must not alter shutter projection"]
+    fn display_pixels_match_with_unified_rectangle_metadata() {
+        use super::super::{GpuCompositor,build_gpu_config_with_webcam};
+        let settings=serde_json::from_value(serde_json::json!({
+            "resolution":{"width":128,"height":128},
+            "visual_settings":{"padding":0,"corner_radius":0,"shadow_enabled":false}
+        })).unwrap();
+        let source:Vec<u8>=(0..128*128).flat_map(|i| {
+            [(i%128*2) as u8,(i/128*2) as u8,if i%8<4 {20} else {230},255]
+        }).collect();
+        for moving in [false,true] {
+            let mut config=build_gpu_config_with_webcam(&settings,&None,Some(128),Some(128));
+            config.window_mode=false;config.motion_blur_enabled=moving;
+            config.motion_blur_pan_intensity=1.0;config.motion_blur_zoom_intensity=1.0;
+            let mut compositor=GpuCompositor::new(config,None,1.0,[1.0;3],None).unwrap();
+            for center in [0.05,0.5,0.95] {for (scale,old_scale) in [(2.0,1.8),(1.0005,1.002)] {
+                let before=camera(old_scale,center-0.01,0.5);
+                let now=camera(scale,center,0.5);
+                let with_rect=|mut value:ZoomFrameState| {
+                    value.rect=Some([0.5-value.center_x*value.scale,
+                        0.5-value.center_y*value.scale,value.scale,value.scale]);
+                    value
+                };
+                compositor.reset_motion_history();
+                compositor.composite_frame(&source,&before,None).unwrap();
+                let expected=compositor.composite_frame(&source,&now,None).unwrap();
+                compositor.reset_motion_history();
+                compositor.composite_frame(&source,&with_rect(before),None).unwrap();
+                let actual=compositor.composite_frame(&source,&with_rect(now),None).unwrap();
+                let differences=actual.iter().zip(&expected).filter(|(a,b)|a!=b).count();
+                assert_eq!(differences,0,"moving={moving}, center={center}, scale={scale}");
+            }}
+        }
+    }
 }
 
 pub(super) fn window_rect(camera:&ZoomFrameState, config:&super::GpuCompositorConfig)->[f32;4] {
-    if let Some([x,y,width,height]) = camera.rect {
+    if let Some([x,y,width,height]) = camera.rect.filter(|_| config.window_mode) {
         return [
             (config.content_offset_x+config.input_offset_x) as f32
                 + ((x+width/2.0)*config.input_width as f64) as f32,

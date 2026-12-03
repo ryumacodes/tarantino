@@ -105,7 +105,7 @@ function EditorShell() {
   const [isLoading, setIsLoading] = useState(true);
   const [processingStatus, setProcessingStatus] = useState<string>('Loading...');
 
-  const { initializeEditor, updateVisualSettings } = useEditorStore();
+  const { initializeEditor, updateVisualSettings } = useEditorStore.getState();
 
   useEffect(() => {
     let handingOff = false;

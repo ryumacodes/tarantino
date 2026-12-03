@@ -1,11 +1,8 @@
-import { useEffect, useState, useRef } from 'react';
+import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { isLinuxRuntime } from '../utils/platform';
-import { useCaptureSettingsWindow } from '../hooks/useCaptureSettingsWindow';
 
 export default function VideoOutputLocation() {
-  const ref = useRef<HTMLElement>(null);
-  useCaptureSettingsWindow(ref);
   const [path, setPath] = useState<string>();
   const [failed, setFailed] = useState(false);
 
@@ -18,7 +15,7 @@ export default function VideoOutputLocation() {
   }, []);
 
   return (
-    <section ref={ref} data-linux={isLinuxRuntime || undefined} className="capture-bar__video-output" aria-label="Video output" onMouseDown={event => event.stopPropagation()}>
+    <section data-linux={isLinuxRuntime || undefined} className="capture-bar__video-output" aria-label="Video output" onMouseDown={event => event.stopPropagation()}>
       <h3>Video output</h3>
       <p>Exported videos are saved to:</p>
       <div className="capture-bar__output-path" title={path} aria-live="polite">

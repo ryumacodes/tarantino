@@ -14,7 +14,7 @@ fn cursor_body_styles_rotation_and_opacity_remain_distinct() {
     let left=config.content_offset_x+config.input_offset_x;
     let top=config.content_offset_y+config.input_offset_y;
     let bounds=(left..left+config.input_width,top..top+config.input_height);
-    let source=vec![0u8;(config.input_width*config.input_height*4) as usize];
+    let source=vec![0u8;(config.source_size[0]*config.source_size[1]*4) as usize];
     let shape=RgbaImage::from_pixel(1,1,image::Rgba([255,255,255,255]));
     let mut compositor=GpuCompositor::new(config,Some(&shape),1.0,[1.0;3],settings.cursor_settings.as_ref()).unwrap();
     let states=simulate_cursor_frames(&[CursorEvent { is_release: false,timestamp_ms:0,x:0.5,y:0.5,is_click:false}],
@@ -74,7 +74,7 @@ fn cursor_body_styles_rotation_and_opacity_remain_distinct() {
         cursor.x=1.1;
         let clipped=compositor.composite_frame(&source,&camera,Some(&cursor)).unwrap();
         for y in 0..128 {for x in 0..128 {
-            if !bounds.0.contains(&(x as u32)) || !bounds.1.contains(&(y as u32)) {
+            if !bounds.0.contains(&(x as f64)) || !bounds.1.contains(&(y as f64)) {
                 assert_eq!(clipped[(y*128+x)*4+3],0,"style{style} swept cursor leaks beyond crop at {x},{y}");
             }
         }}
@@ -99,7 +99,7 @@ fn write_cursor_rotation_preview_fixtures() {
     })).unwrap();
     let mut config=build_gpu_config_with_webcam(&settings,&None,Some(128),Some(128));
     config.background_color=[0.0;4];config.motion_blur_enabled=false;
-    let source=vec![0u8;(config.input_width*config.input_height*4) as usize];
+    let source=vec![0u8;(config.source_size[0]*config.source_size[1]*4) as usize];
     let shape=RgbaImage::from_pixel(1,1,image::Rgba([255,255,255,255]));
     let mut compositor=GpuCompositor::new(config,Some(&shape),1.0,[1.0;3],settings.cursor_settings.as_ref()).unwrap();
     let states=simulate_cursor_frames(&[CursorEvent { is_release: false,timestamp_ms:0,x:0.5,y:0.5,is_click:false}],
@@ -127,7 +127,7 @@ fn write_temporal_cursor_preview_fixtures() {
             "motion_blur_pan_intensity":1,"motion_blur_zoom_intensity":1,"motion_blur_cursor_intensity":1}
     })).unwrap();
     let mut config=build_gpu_config_with_webcam(&settings,&None,Some(128),Some(128));config.background_color=[0.0;4];
-    let source=vec![0u8;(config.input_width*config.input_height*4) as usize];
+    let source=vec![0u8;(config.source_size[0]*config.source_size[1]*4) as usize];
     let shape=RgbaImage::from_pixel(1,1,image::Rgba([255,255,255,255]));
     let mut compositor=GpuCompositor::new(config,Some(&shape),1.0,[1.0;3],settings.cursor_settings.as_ref()).unwrap();
     let states=simulate_cursor_frames(&[CursorEvent { is_release: false,timestamp_ms:0,x:0.5,y:0.5,is_click:false}],
@@ -178,7 +178,7 @@ fn write_cursor_trail_preview_fixtures() {
     for window in [false,true] {for scale in [1.0,1.5,2.0] {
         let mut config=build_gpu_config_with_webcam(&settings,&None,Some(128),Some(128));
         config.background_color=[0.0;4];config.motion_blur_enabled=false;config.window_mode=window;
-        let source=vec![0u8;(config.input_width*config.input_height*4) as usize];
+        let source=vec![0u8;(config.source_size[0]*config.source_size[1]*4) as usize];
         let mut compositor=GpuCompositor::new(config,Some(&shape),1.0,[1.0;3],settings.cursor_settings.as_ref()).unwrap();
         let camera=ZoomFrameState{rect:None,scale,center_x:0.5,center_y:0.5};
         let cursor=&frames[90];
@@ -201,7 +201,7 @@ fn write_cursor_fade_preview_fixtures() {
     })).unwrap();
     let mut config=build_gpu_config_with_webcam(&settings,&None,Some(128),Some(128));
     config.background_color=[0.0;4];config.motion_blur_enabled=false;
-    let source=vec![0u8;(config.input_width*config.input_height*4) as usize];
+    let source=vec![0u8;(config.source_size[0]*config.source_size[1]*4) as usize];
     let shape=RgbaImage::from_pixel(1,1,image::Rgba([255,255,255,255]));
     let mut compositor=GpuCompositor::new(config,Some(&shape),1.0,[1.0;3],settings.cursor_settings.as_ref()).unwrap();
     let states=simulate_cursor_frames(&[CursorEvent { is_release: false,timestamp_ms:0,x:0.5,y:0.5,is_click:false}],
@@ -230,7 +230,7 @@ fn cursor_fade_coverage_stays_local_across_scales() {
     })).unwrap();
     let mut config=build_gpu_config_with_webcam(&settings,&None,Some(256),Some(256));
     config.background_color=[0.0;4];config.motion_blur_enabled=false;
-    let source=vec![0u8;(config.input_width*config.input_height*4) as usize];
+    let source=vec![0u8;(config.source_size[0]*config.source_size[1]*4) as usize];
     let shape=RgbaImage::from_pixel(1,1,image::Rgba([255;4]));
     let mut compositor=GpuCompositor::new(config,Some(&shape),1.0,[1.0;3],settings.cursor_settings.as_ref()).unwrap();
     compositor.cursor_style=1.0;
@@ -281,7 +281,7 @@ fn measure_cursor_fade_compositor_latency() {
     })).unwrap();
     let mut config=build_gpu_config_with_webcam(&settings,&None,Some(1920),Some(1080));
     config.background_color=[0.0;4];config.motion_blur_enabled=false;
-    let source=vec![0u8;(config.input_width*config.input_height*4) as usize];
+    let source=vec![0u8;(config.source_size[0]*config.source_size[1]*4) as usize];
     let shape=RgbaImage::from_pixel(1,1,image::Rgba([255;4]));
     let mut compositor=GpuCompositor::new(config,Some(&shape),3.0,[1.0;3],settings.cursor_settings.as_ref()).unwrap();
     let states=simulate_cursor_frames(&[CursorEvent { is_release: false,timestamp_ms:0,x:0.5,y:0.5,is_click:false}],
@@ -464,7 +464,7 @@ fn source_crop_preserves_cursor_motion_into_padding() {
         config.motion_blur_pan_intensity=0.0;config.motion_blur_zoom_intensity=0.0;
         let left=config.content_offset_x+config.input_offset_x;
         let right=left+config.input_width;
-        let source=vec![0u8;(config.input_width*config.input_height*4) as usize];
+        let source=vec![0u8;(config.source_size[0]*config.source_size[1]*4) as usize];
         let shape=RgbaImage::from_pixel(1,1,image::Rgba([255;4]));
         let mut compositor=GpuCompositor::new(config,Some(&shape),1.0,[1.0;3],settings.cursor_settings.as_ref()).unwrap();
         let camera=ZoomFrameState{rect:None,scale:1.0,center_x:0.5,center_y:0.5};
@@ -474,7 +474,7 @@ fn source_crop_preserves_cursor_motion_into_padding() {
             cursor.x=x;compositor.reset_motion_history();
             let stationary=compositor.composite_frame(&source,&camera,Some(&cursor)).unwrap();
             let outside_alpha=|frame:&[u8]|frame.chunks_exact(4).enumerate()
-                .filter(|(i,_)|{let x=(*i%128) as u32;x<left||x>=right})
+                .filter(|(i,_)|{let x=(*i%128) as f64;x<left||x>=right})
                 .map(|(_,p)|p[3] as u64).sum::<u64>();
             assert!(outside_alpha(&stationary)>100,"{mode} hides stationary cursor beyond crop at {x}");
             cursor.x=0.5;compositor.reset_motion_history();
@@ -496,7 +496,7 @@ fn display_cursor_projection_renders_like_viewport_coordinates() {
     })).unwrap();
     let mut config=build_gpu_config_with_webcam(&settings,&None,Some(256),Some(256));
     config.motion_blur_enabled=false;
-    let source=vec![0u8;(config.input_width*config.input_height*4) as usize];
+    let source=vec![0u8;(config.source_size[0]*config.source_size[1]*4) as usize];
     let shape=RgbaImage::from_pixel(1,1,image::Rgba([255,255,255,255]));
     let mut compositor=GpuCompositor::new(config,Some(&shape),1.0,[1.0;3],settings.cursor_settings.as_ref()).unwrap();
     let spring=SpringConfig{tension:170.0,friction:30.0,mass:0.0};
@@ -521,5 +521,118 @@ fn display_cursor_projection_renders_like_viewport_coordinates() {
             let blank=compositor.composite_frame(&source,&identity,None).unwrap();
             assert_ne!(a,blank,"fixture must draw the cursor");
         }
+    }
+}
+
+#[test]
+#[ignore="native GPU; trail preview comparison fixtures"]
+fn write_rate_trail_fixtures() {
+    let settings:crate::video_processing::ExportSettings=serde_json::from_value(serde_json::json!({
+        "resolution":{"width":128,"height":128},
+        "cursor_settings":{"enabled":true,"size":1,"color":"#ffffff","click_effect":"none","shadow_intensity":30,
+            "trail_enabled":true,"trail_length":15,"trail_opacity":0.5},
+        "visual_settings":{"padding":25,"corner_radius":0,"shadow_enabled":false}
+    })).unwrap();
+    let events=[CursorEvent{ is_release: false,timestamp_ms:0,x:0.1,y:0.3,is_click:false},CursorEvent{ is_release: false,timestamp_ms:1000,x:0.9,y:0.7,is_click:false}];
+    let clips = serde_json::from_value::<Vec<crate::video_processing::timeline::EditClip>>(serde_json::json!([
+        {"id":"a","startTime":0,"sourceIn":0,"sourceOut":253.5,"duration":253.5,"playbackRate":1,"trackOrder":0,"muted":false},
+        {"id":"b","startTime":253.5,"sourceIn":253.5,"sourceOut":953.5,"duration":350,"playbackRate":2,"trackOrder":0,"muted":false}
+    ])).unwrap();
+    let plan=crate::video_processing::timeline::EditTimeline::build(&clips,0.0,603.5).unwrap();
+    let render=|fps|crate::cursor_renderer::edited_simulation::simulate(&events,&[],&plan,"recording.mp4",
+        &SpringConfig{tension:170.0,friction:30.0,mass:0.0},settings.cursor_settings.as_ref().unwrap(),&None,fps);
+    let frames=render(120.0);
+    let shape=RgbaImage::from_pixel(1,1,image::Rgba([255,255,255,255]));
+    let mut fixtures=Vec::new();
+    for window in [false,true] {let scale=if window {1.5} else {1.0};
+        let mut config=build_gpu_config_with_webcam(&settings,&None,Some(128),Some(128));
+        config.background_color=[0.0;4];config.motion_blur_enabled=false;config.window_mode=window;
+        let source=vec![0u8;(config.source_size[0]*config.source_size[1]*4) as usize];
+        let mut compositor=GpuCompositor::new(config,Some(&shape),1.0,[1.0;3],settings.cursor_settings.as_ref()).unwrap();
+        let camera=ZoomFrameState{rect:None,scale,center_x:0.5,center_y:0.5};
+        for fps in [24u32,30,60,120] {
+        let export=render(fps as f64);
+        let first=(253.5*fps as f64/1000.0).ceil() as usize;
+        for index in first-1..=first+1 {
+        let time=index as f64*1000.0/fps as f64;
+        let cursor=&export[index];
+        let expected=compositor.composite_frame(&source,&camera,Some(cursor)).unwrap();
+        let trail=cursor.trail_points().iter().map(|point|[point.x,point.y,point.alpha,point.size]).collect::<Vec<_>>();
+        fixtures.push(serde_json::json!({"time":time,"fps":fps,"window":window,"scale":scale,"cursor":[cursor.x,cursor.y,cursor.opacity],"trail":trail,
+            "frames":frames.iter().map(|frame|[frame.x,frame.y,frame.opacity]).collect::<Vec<_>>(),"expected":expected}));
+    }}}
+    let path=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("oss-research/rate-trail-native.json");
+    std::fs::write(path,serde_json::to_vec(&fixtures).unwrap()).unwrap();
+}
+
+#[test]
+#[ignore = "requires native GPU; ripple samples crossing the footage crop"]
+fn ripple_fades_footage_at_the_crop_boundary() {
+    let settings = serde_json::from_value(serde_json::json!({
+        "resolution": {"width": 256, "height": 256},
+        "cursor_settings": {"enabled": true, "click_effect": "ripple"},
+        "visual_settings": {"padding": 0, "corner_radius": 0, "shadow_enabled": false}
+    })).unwrap();
+    let mut config = build_gpu_config_with_webcam(&settings, &None, Some(256), Some(256));
+    config.motion_blur_enabled = false;
+    config.background_color = [0.0, 0.0, 0.0, 1.0];
+    let crop = crate::video_processing::source_crop::SourceCrop {
+        x: 0.25, y: 0.25, width: 0.5, height: 0.5,
+    };
+    let plan = crop.sampling(512, 512, 8).unwrap();
+    config.set_source_crop(plan, [512, 512]);
+    let source = vec![255; (plan.decode.width * plan.decode.height * 4) as usize];
+    let shape = RgbaImage::from_pixel(1, 1, image::Rgba([0; 4]));
+    let mut compositor = GpuCompositor::new(config, Some(&shape), 1.0, [1.0; 3], settings.cursor_settings.as_ref()).unwrap();
+    let camera = ZoomFrameState { rect: None, scale: 1.0, center_x: 0.5, center_y: 0.5 };
+    let mut cursor = crate::cursor_renderer::CursorFrameState::default();
+    cursor.ripple_progress = 0.13;
+    cursor.ripple_x = -0.13;
+    cursor.ripple_y = 0.5;
+    let plain = compositor.composite_frame(&source, &camera, None).unwrap();
+    let ripple = compositor.composite_frame(&source, &camera, Some(&cursor)).unwrap();
+    let edge = 128 * 256 * 4;
+    assert_eq!(plain[edge], 255);
+    assert!(ripple[edge] < 32, "displaced crop edge red = {}", ripple[edge]);
+    assert_eq!(ripple[edge + 128 * 4], 255);
+}
+
+#[test]
+#[ignore = "requires a native GPU"]
+fn disabling_pressed_cursor_tint_preserves_the_circle_effect() {
+    let camera = ZoomFrameState { rect: None, scale: 1.0, center_x: 0.5, center_y: 0.5 };
+    let shape = RgbaImage::from_pixel(1, 1, image::Rgba([255; 4]));
+    let source = vec![0; 256 * 256 * 4];
+    for highlight in [None, Some(true), Some(false)] {
+        let settings: crate::video_processing::ExportSettings = serde_json::from_value(serde_json::json!({
+            "resolution": {"width":256,"height":256},
+            "cursor_settings": {"color":"#00ff00","highlight_color":"#ff0000",
+                "highlight_clicks":highlight,"click_effect":"circle"},
+            "visual_settings": {"padding":0,"corner_radius":0,"shadow_enabled":false}
+        })).unwrap();
+        let config = build_gpu_config_with_webcam(&settings, &None, Some(256), Some(256));
+        let mut compositor = GpuCompositor::new(config, Some(&shape), 2.0, [1.0; 3],
+            settings.cursor_settings.as_ref()).unwrap();
+        let mut state = crate::cursor_renderer::CursorFrameState::default();
+        state.x = 0.5;
+        state.y = 0.5;
+        state.opacity = 1.0;
+        state.is_clicking = 1.0;
+        state.circle_hl_progress = 0.25;
+        state.circle_hl_x = 0.25;
+        state.circle_hl_y = 0.25;
+        let frame = compositor.composite_frame(&source, &camera, Some(&state)).unwrap();
+        let pixel = |x: usize, y: usize| &frame[(y * 256 + x) * 4..][..3];
+        let mut body_has_fill = false;
+        for y in 128..165 {
+            for x in 128..158 {
+                let rgb = pixel(x, y);
+                let (expected, other) = if highlight == Some(false) { (1, 0) } else { (0, 1) };
+                body_has_fill |= rgb[expected] > 180 && rgb[other] < 60;
+            }
+        }
+        assert!(body_has_fill, "unexpected pressed body color for {highlight:?}");
+        let circle = pixel(64, 64);
+        assert!(circle[0] > circle[1] + 45, "circle lost highlight color for {highlight:?}");
     }
 }

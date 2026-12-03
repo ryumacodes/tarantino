@@ -79,8 +79,8 @@ async fn contiguous_hidden_clips_keep_visibility_mapping() {
 }
 
 async fn verify(root: &Path, contiguous: bool) {
-    let input = root.join("black.mkv");
-    ffmpeg(&["-v", "error", "-f", "lavfi", "-i", "color=c=black:s=128x128:r=60:d=1",
+    let input = root.join("stripes.mkv");
+    ffmpeg(&["-v", "error", "-f", "lavfi", "-i", "nullsrc=s=128x128:r=60:d=1,geq=lum='16+110*mod(floor(X/4),2)':cb=128:cr=128",
         "-c:v", "ffv1", input.to_str().unwrap()]);
     std::fs::write(input.with_extension("mouse.json"), serde_json::to_vec(&serde_json::json!([
         {"timestamp":0,"x":40,"y":40,"event_type":{"ButtonPress":"Left"}},
@@ -96,13 +96,14 @@ async fn verify(root: &Path, contiguous: bool) {
     // Each clip repeats the same source interval at 2x. Thus hidden output cannot
     // be explained by an empty sidecar, an idle source interval or source-time masking.
     let mut baseline = Vec::new();
-    for effect in ["none", "ripple", "circle"] {
+    let mut hidden_control = Vec::new();
+    for effect in ["hidden", "none", "ripple", "circle"] {
         let output = root.join(format!("{effect}.mp4"));
         let mut value = serde_json::json!({
             "output_path":output,"resolution":{"width":128,"height":128},
             "source_width":128,"source_height":128,"frame_rate":60,"format":"mp4","codec":"h264",
             "trim_start":125,"trim_end":625,"zoom_blocks":[],
-            "cursor_settings":{"enabled":true,"size":1,"color":"#ffffff",
+            "cursor_settings":{"enabled":effect != "hidden","size":1,"color":"#ffffff",
                 "click_effect":effect,"trail_enabled":true,"trail_length":15},
             "visual_settings":{"padding":0,"corner_radius":0,"shadow_enabled":false},
             "timeline_clips":[
@@ -124,6 +125,10 @@ async fn verify(root: &Path, contiguous: bool) {
         let decoded = ffmpeg(&["-v","error","-i",output.to_str().unwrap(),"-map","0:v",
             "-fps_mode","passthrough","-f","rawvideo","-pix_fmt","rgb24","-"]);
         assert_eq!(decoded.len(), (if contiguous {45} else {30}) * 128 * 128 * 3);
+        if effect == "hidden" {
+            hidden_control = decoded;
+            continue;
+        }
         if effect == "none" {
             baseline = decoded.clone();
         } else {
@@ -133,11 +138,15 @@ async fn verify(root: &Path, contiguous: bool) {
         }
         for (index, frame) in decoded.chunks_exact(128 * 128 * 3).enumerate() {
             let time = index as f64 * 1000.0 / 60.0;
-            let bright_pixels = frame.chunks_exact(3).filter(|rgb| rgb.iter().any(|v| *v > 32)).count();
+            let offset = index * frame.len();
+            let clean = &hidden_control[offset..offset + frame.len()];
             if (125.0..if contiguous {625.0} else {375.0}).contains(&time) {
-                assert_eq!(bright_pixels, 0, "{effect}: stale cursor/effect in hidden frame {index}; artifacts at {}", root.display());
+                let strongest_change = frame.iter().zip(clean).map(|(a,b)| a.abs_diff(*b)).max().unwrap();
+                assert!(strongest_change < 24, "{effect}: hidden frame {index} differs from clean footage by {strongest_change}");
             } else {
-                assert!(bright_pixels > 20, "{effect}: cursor absent from visible frame {index}; artifacts at {}", root.display());
+                let changed_pixels = frame.chunks_exact(3).zip(clean.chunks_exact(3))
+                    .filter(|(rgb, base)| rgb.iter().zip(*base).any(|(a,b)| a.abs_diff(*b) > 32)).count();
+                assert!(changed_pixels > 20, "{effect}: cursor absent from visible frame {index}; artifacts at {}", root.display());
             }
         }
     }

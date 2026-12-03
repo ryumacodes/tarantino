@@ -6,6 +6,7 @@
 use crate::cursor_renderer::{CursorEvent, SpringConfig, SpringState, TargetTolerance, spring_step, step_frame_spring};
 use crate::video_processing::types::ZoomBlock;
 mod schedule;
+pub(crate) mod instant;
 mod center_lookup;
 mod viewport;
 mod rectangle;

@@ -118,7 +118,7 @@ it('replaces full preparation with a prefix at the latest seek position', async 
   expect(restart).toHaveBeenCalledTimes(1);
   expect(calls).toEqual([5000, undefined, 48000, undefined]);
   expect(published).toEqual([['5000', false], ['48000', false], ['undefined', true]]);
-  expect(unsubscribe).toHaveBeenCalledTimes(2);
+  expect(unsubscribe).toHaveBeenCalledTimes(calls.length);
 });
 
 it.each([2000, 58000])('keeps full preparation for a covered or near-end seek to %s', async time => {
@@ -192,4 +192,28 @@ it('reports replacement registration failure after stopping obsolete work', asyn
   time = 20000;
   notify();
   await rejected;
+});
+
+it('interrupts a long opening prefix when an earlier playhead can be served sooner', async () => {
+  let time = 240000;
+  let notify = () => {};
+  let rejectOpening!: (error: Error) => void;
+  const opening = new Promise<string>((_, reject) => { rejectOpening = reject; });
+  const calls: (number | undefined)[] = [];
+  const publish = vi.fn();
+  const restart = vi.fn(async () => { rejectOpening(new Error('cancelled')); });
+  const loading = loadCursorPreview(300000, () => time, async until => {
+    calls.push(until);
+    return calls.length === 1 ? opening : String(until);
+  }, publish, () => false, {
+    subscribe: listener => { notify = listener; return () => {}; }, restart,
+  });
+  time -= 1000;
+  notify();
+  expect(restart).not.toHaveBeenCalled();
+  time = 2000;
+  notify();
+  await loading;
+  expect(calls).toEqual([245000, 7000, undefined]);
+  expect(publish.mock.calls).toEqual([['7000', false], ['undefined', true]]);
 });

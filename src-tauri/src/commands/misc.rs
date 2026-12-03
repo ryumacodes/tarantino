@@ -19,6 +19,8 @@ pub fn bring_capture_bar_to_front(app: &AppHandle) -> Result<(), String> {
     // X11/KWin may recreate the window-manager state after hide/show.
     bar.set_always_on_top(true).map_err(|e| e.to_string())?;
     bar.set_focus().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    bar.as_ref().set_focus().map_err(|e| e.to_string())?;
     Ok(())
 }
 

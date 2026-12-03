@@ -20,9 +20,13 @@ export class MaskSource {
   this.target=new WebGLRenderTarget(width,height,{depthBuffer:false,stencilBuffer:false,
    minFilter:LinearFilter,magFilter:LinearFilter,colorSpace:NoColorSpace,generateMipmaps:false});
  }
- update(renderer:WebGLRenderer,source:Texture){
+ update(renderer:WebGLRenderer,source:Texture,rotateUpload=false){
   this.material.uniforms.source.value=source;
   this.material.uniforms.crop.value.set(this.crop.x,this.crop.y,this.crop.width,this.crop.height);
+  if(rotateUpload){
+   const crop=this.material.uniforms.crop.value;
+   crop.set(this.crop.sourceWidth-crop.x,this.crop.sourceHeight-crop.y,-crop.z,-crop.w);
+  }
   this.material.uniforms.dimensions.value.set(this.crop.sourceWidth,this.crop.sourceHeight,this.target.width,this.target.height);
   // Video uploads remain encoded; ordinary sRGB textures are hardware-decoded.
   this.material.uniforms.encode.value=source.colorSpace===SRGBColorSpace&&!(source as Texture&{isVideoTexture?:boolean}).isVideoTexture;

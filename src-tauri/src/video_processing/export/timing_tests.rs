@@ -86,7 +86,7 @@ fn verify_timing(root: &Path, codec: &str, fps: u32) {
             "-select_streams",
             "v:0",
             "-show_entries",
-            "frame=best_effort_timestamp_time:stream=duration,nb_frames",
+            "frame=best_effort_timestamp_time:stream=duration,nb_frames,color_primaries,color_transfer,color_space,color_range",
             "-of",
             "json",
         ])
@@ -95,6 +95,11 @@ fn verify_timing(root: &Path, codec: &str, fps: u32) {
         .unwrap();
     assert!(probe.status.success());
     let data: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+    let stream = &data["streams"][0];
+    assert_eq!(stream["color_primaries"], "bt709");
+    assert_eq!(stream["color_transfer"], "iec61966-2-1");
+    assert_eq!(stream["color_space"], "bt709");
+    assert_eq!(stream["color_range"], "tv");
     let frames = data["frames"].as_array().unwrap();
     assert_eq!(
         frames.len(),

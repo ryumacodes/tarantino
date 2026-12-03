@@ -1,6 +1,7 @@
 //! FFmpeg timeline and GPU export integration checks.
 mod camera_silence;
 mod camera_reference;
+mod frame_sampling;
 use super::{
     audio_export::{AudioTrackFiles, append_audio_inputs},
     codec_config::add_trim_settings,

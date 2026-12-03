@@ -1,7 +1,7 @@
-import type { SourceTimeResolver } from './sourceTimeResolver';
+import { zoomEditSourceTime, type SourceTimeResolver } from './sourceTimeResolver';
 import type { EditorState, ZoomBlock } from '../../stores/editor/types';
 import { MIN_ZOOM_DURATION_MS } from './zoomTiming';
-import { previewSample, timelineDuration, visibleTimelineSegments, type TimelineState } from './previewTimeline';
+import { timelineDuration, visibleTimelineSegments, type TimelineState } from './previewTimeline';
 
 export interface SourceRangeView {
   occurrenceId: string;
@@ -40,15 +40,29 @@ export function projectSourceRange(state: TimelineState, start: number, end: num
   return result;
 }
 
+const emptyBlocks: readonly ZoomBlock[] = [];
+const rangeIndexes = new WeakMap<readonly ZoomBlock[], { ordered: ZoomBlock[]; overlaps: boolean }>();
+
+function rangeIndex(blocks: readonly ZoomBlock[]) {
+  let index = rangeIndexes.get(blocks);
+  if (!index) {
+    const ordered = [...blocks].sort((a, b) => a.start_time - b.start_time);
+    const overlaps = ordered.some((block, i) => i > 0 && ordered[i - 1].end_time > block.start_time);
+    index = { ordered, overlaps };
+    rangeIndexes.set(blocks, index);
+  }
+  return index;
+}
+
 export function zoomRangeLimits(blockId: string, blocks: readonly ZoomBlock[], sourceDuration: number) {
-  const ordered = [...blocks].sort((a,b) => a.start_time-b.start_time);
+  const { ordered } = rangeIndex(blocks);
   const index = ordered.findIndex(block => block.id === blockId);
   return { start: ordered[index-1]?.end_time ?? 0,
     end: ordered[index+1]?.start_time ?? sourceDuration };
 }
 
 export function indexZoomRangeLimits(blocks: readonly ZoomBlock[], sourceDuration: number) {
-  const ordered = [...blocks].sort((a,b) => a.start_time-b.start_time);
+  const { ordered } = rangeIndex(blocks);
   return new Map(ordered.map((block, index) => [block.id, {
     start: ordered[index-1]?.end_time ?? 0,
     end: ordered[index+1]?.start_time ?? sourceDuration,
@@ -76,19 +90,36 @@ export function editSourceRange(view: SourceRangeView, deltaMs: number, type: 'm
     const lower=resolver.toPlayback(limits.start), upper=resolver.toPlayback(limits.end);
     const length=originalEnd-originalStart;
     const minimum=Math.min(length,MIN_ZOOM_DURATION_MS);
-    let start=originalStart, end=originalEnd;
-    if (type==='move') {
-      if (deltaMs===0 || (start+deltaMs<lower && start<=lower) || (end+deltaMs>upper && end>=upper))
-        return {start_time:view.originalStart,end_time:view.originalEnd};
-      start=Math.max(lower,Math.min(upper-length,start+deltaMs));
-      end=start+length;
-    } else if (type==='start') {
-      start=Math.max(lower,Math.min(end-minimum,view.startTime+deltaMs));
-    } else {
-      end=Math.min(upper,Math.max(start+minimum,view.endTime+deltaMs));
+    const shrinking = type === 'start' ? deltaMs > 0 : type === 'end' && deltaMs < 0;
+    // A cut has two source endpoints. Keep the authored one when the minimum
+    // duration prevents the handle from moving on the playback clock.
+    if (deltaMs === 0 || (shrinking && length <= MIN_ZOOM_DURATION_MS)) {
+      return {start_time:view.originalStart,end_time:view.originalEnd};
     }
-    return {start_time:type==='end' ? view.originalStart : Math.round(resolver.toSource(start)),
-      end_time:type==='start' ? view.originalEnd : Math.round(resolver.toSource(end))};
+    if (type === 'move') {
+      const shift = Math.max(resolver.toPlayback(0) - originalStart,
+        Math.min(resolver.toPlayback(sourceDuration) - originalEnd, deltaMs));
+      if (shift === 0) return {start_time:view.originalStart,end_time:view.originalEnd};
+      const start = resolver.toSource(originalStart + shift);
+      const end = resolver.toSource(originalEnd + shift);
+      // A source boundary in a deleted interval has no unique inverse on the
+      // playback clock. Keep the exact neighbor time on the constrained side.
+      if (start < limits.start) {
+        if (view.originalStart <= limits.start) return {start_time:view.originalStart,end_time:view.originalEnd};
+        return {start_time:limits.start,end_time:Math.min(limits.end,resolver.toSource(lower + length))};
+      }
+      if (end > limits.end) {
+        if (view.originalEnd >= limits.end) return {start_time:view.originalStart,end_time:view.originalEnd};
+        return {start_time:Math.max(limits.start,resolver.toSource(upper - length)),end_time:limits.end};
+      }
+      return {start_time:start,end_time:end};
+    }
+    if (type === 'start') {
+      const time = Math.min(originalEnd - minimum, view.startTime + deltaMs);
+      return {start_time:Math.max(limits.start,resolver.toSource(time)),end_time:view.originalEnd};
+    }
+    const time = Math.max(originalStart + minimum, view.endTime + deltaMs);
+    return {start_time:view.originalStart,end_time:Math.min(limits.end,resolver.toSource(time))};
   }
   const delta=deltaMs*view.rate;
   const length=view.originalEnd-view.originalStart;
@@ -98,11 +129,11 @@ export function editSourceRange(view: SourceRangeView, deltaMs: number, type: 'm
       || (view.originalEnd+delta > limits.end && view.originalEnd >= limits.end))
       return {start_time:view.originalStart,end_time:view.originalEnd};
     const start=Math.max(limits.start,Math.min(limits.end-length,view.originalStart+delta));
-    return {start_time:Math.round(start),end_time:Math.round(start+length)};
+    return {start_time:start,end_time:start+length};
   }
   return type==='start'
-    ? {start_time:Math.round(Math.max(limits.start,Math.min(view.originalEnd-minimum,view.sourceStart+delta))),end_time:Math.round(view.originalEnd)}
-    : {start_time:Math.round(view.originalStart),end_time:Math.round(Math.min(limits.end,Math.max(view.originalStart+minimum,view.sourceEnd+delta)))};
+    ? {start_time:Math.max(limits.start,Math.min(view.originalEnd-minimum,view.sourceStart+delta)),end_time:view.originalEnd}
+    : {start_time:view.originalStart,end_time:Math.min(limits.end,Math.max(view.originalStart+minimum,view.sourceEnd+delta))};
 }
 
 export function newSourceZoomRange(
@@ -110,18 +141,26 @@ export function newSourceZoomRange(
   time: number,
   sourceLength = 3000,
 ): { start_time: number; end_time: number; splitBlockId?: string } | null {
-  const sample=previewSample(state,time);
-  if (sample.sourceTime===null || time>=timelineDuration(state)) return null;
-  const start=Math.round(sample.sourceTime);
-  const blocks=state.zoomAnalysis?.zoom_blocks ?? [];
-  const containing=blocks.find(block => block.start_time < start && block.end_time > start);
-  if (containing) {
+  if (time >= timelineDuration(state)) return null;
+  const start = zoomEditSourceTime(state, time);
+  if (start === null) return null;
+  const blocks = state.zoomAnalysis?.zoom_blocks ?? emptyBlocks;
+  const { ordered, overlaps } = rangeIndex(blocks);
+  let low = 0, high = ordered.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (ordered[mid].start_time < start) low = mid + 1;
+    else high = mid;
+  }
+  // Overlapping saved ranges use the first match in project order.
+  const containing = overlaps
+    ? blocks.find(block => block.start_time < start && block.end_time > start)
+    : ordered[low - 1];
+  if (containing && containing.end_time > start) {
     if (start-containing.start_time < MIN_ZOOM_DURATION_MS
       || containing.end_time-start < MIN_ZOOM_DURATION_MS) return null;
     return {start_time:start,end_time:containing.end_time,splitBlockId:containing.id};
   }
-  const nextStart=blocks.reduce((next,block) => block.start_time >= start
-    ? Math.min(next,block.start_time) : next,state.duration);
-  const end=Math.min(nextStart,start+sourceLength);
+  const end = Math.min(ordered[low]?.start_time ?? state.duration, state.duration, start + sourceLength);
   return end-start>=MIN_ZOOM_DURATION_MS ? {start_time:start,end_time:end} : null;
 }

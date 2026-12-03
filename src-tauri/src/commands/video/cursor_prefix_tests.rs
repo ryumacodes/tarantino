@@ -28,7 +28,7 @@ async fn bounded_preview_preserves_full_motion_across_cuts_loops_and_chunk_edges
                     })).unwrap());
                     compute_cursor_trajectory(path.to_string_lossy().into_owned(),30000,120,100,100,
                         1.0,true,2000,true,2000,looped,None,None,Some(470.0),Some(70.0),Some(3.0),
-                        Some(7.0),Some(true),Some(30.0),Some(mode.into()),request,None,Some(false),None,until, job)
+                        Some(7.0),Some(true),Some(30.0),Some(mode.into()),request,None,Some(false),None,until, job,None, None)
                 };
                 let full: Value = serde_json::from_str(&run(None, None).await.unwrap()).unwrap();
                 let full = full.get("frames").unwrap_or(&full).as_array().unwrap();
@@ -70,7 +70,7 @@ async fn recorded_bounded_preview_profile() {
             let start = std::time::Instant::now();
             let response = compute_cursor_trajectory(path.clone(),duration,120,width,height,
                 1.0,false,2000,false,0,false,None,None,Some(470.0),Some(70.0),Some(3.0),
-                Some(0.0),Some(true),Some(30.0),Some("horizontal".into()),edit,None,Some(false),None,until, job.clone())
+                Some(0.0),Some(true),Some(30.0),Some("horizontal".into()),edit,None,Some(false),None,until, job.clone(),None, None)
                 .await.unwrap();
             println!("BOUNDED_PREVIEW cached={cached} edited={edited} until={until:?} ms={:.3} bytes={}",
                 start.elapsed().as_secs_f64()*1000.0,response.len());
@@ -101,13 +101,13 @@ async fn contiguous_trim_prefix_uses_the_returned_trajectory_clock() {
             })).unwrap();
             compute_cursor_trajectory(path.to_string_lossy().into_owned(),30000,120,100,100,
                 1.0,false,2000,false,0,looped,None,None,Some(470.0),Some(70.0),Some(3.0),
-                Some(0.0),Some(true),Some(30.0),Some("horizontal".into()),Some(edit),None,Some(false),None,until, None)
+                Some(0.0),Some(true),Some(30.0),Some("horizontal".into()),Some(edit),None,Some(false),None,until, None,None, None)
         };
         let full: Value = serde_json::from_str(&run(None).await.unwrap()).unwrap();
         let prefix: Value = serde_json::from_str(&run(Some(5000)).await.unwrap()).unwrap();
         assert_eq!(prefix.is_object(),looped);
         if looped {
-            assert_eq!(prefix["originMs"],10000);
+            assert_eq!(prefix["originMs"].as_f64(),Some(10000.0));
             assert_eq!(prefix["outputTime"],true);
         }
         let full = full.get("frames").unwrap_or(&full).as_array().unwrap();
@@ -138,7 +138,7 @@ async fn recorded_seek_replacement_preserves_frames_and_cancels_full_work() {
             })).unwrap());
             compute_cursor_trajectory(path.clone(),duration,120,width,height,
                 1.0,false,2000,false,0,false,None,None,Some(470.0),Some(70.0),Some(3.0),
-                Some(0.0),Some(true),Some(30.0),Some("horizontal".into()),edit,None,Some(false),None,until,job)
+                Some(0.0),Some(true),Some(30.0),Some("horizontal".into()),edit,None,Some(false),None,until,job,None, None)
         };
         let owner = uuid::Uuid::new_v4().to_string();
         let first = crate::commands::cursor_preview_jobs::begin(&owner);

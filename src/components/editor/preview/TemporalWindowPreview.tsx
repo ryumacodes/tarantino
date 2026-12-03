@@ -1,5 +1,5 @@
 import {useEffect,useMemo,type MutableRefObject,type RefObject} from 'react';
-import {useFrame} from '@react-three/fiber';
+import {useFrame,useThree} from '@react-three/fiber';
 import {Group,Mesh,PlaneGeometry,ShaderMaterial} from 'three';
 import {TemporalWindowPass,type TemporalWindowInputs} from './TemporalWindowPass';
 
@@ -8,10 +8,12 @@ export interface TemporalWindowFrame {
 }
 
 /** Replace the original window group with one temporally composed scene layer. */
-export function TemporalWindowPreview({original,activeRef,canvasWidth,canvasHeight,getFrame}:{
+export function TemporalWindowPreview({original,activeRef,canvasWidth,canvasHeight,getFrame,onRippleRendered}:{
   original:RefObject<Group|null>;activeRef:MutableRefObject<boolean>;
   canvasWidth:number;canvasHeight:number;getFrame:()=>TemporalWindowFrame|null;
+  onRippleRendered?:()=>void;
 }) {
+  const {gl, camera, scene} = useThree();
   const resources=useMemo(()=>{
     const pass=new TemporalWindowPass(1,1);
     const material=new ShaderMaterial({transparent:true,depthWrite:false,toneMapped:false,
@@ -28,13 +30,19 @@ export function TemporalWindowPreview({original,activeRef,canvasWidth,canvasHeig
     const mesh=new Mesh(new PlaneGeometry(1,1),material);mesh.visible=false;
     return {pass,material,mesh};
   },[]);
-  useFrame(({gl})=>{
+  useEffect(() => {
+    resources.pass.prepare(gl);
+    gl.compile(resources.mesh, camera, scene);
+  }, [gl, camera, scene, resources]);
+
+  useFrame(()=>{
     const group=original.current;
     resources.mesh.visible=false;activeRef.current=false;
     if(group)group.visible=true;
     const frame=getFrame();
     if(!frame||!group)return;
-    resources.pass.render(gl,frame.width,frame.height,frame.input);
+    resources.material.uniforms.layer.value=resources.pass.render(gl,frame.width,frame.height,frame.input);
+    if(frame.input.ripple) onRippleRendered?.();
     resources.mesh.scale.set(canvasWidth,canvasHeight,1);
     resources.mesh.visible=true;group.visible=false;activeRef.current=true;
   },-.5);

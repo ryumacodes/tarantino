@@ -56,13 +56,16 @@ pub async fn extract_thumbnails(
     // Limit concurrent FFmpeg processes to avoid GPU/CPU contention
     let semaphore = Arc::new(Semaphore::new(3));
 
+    let has_leading_edit = super::presentation::leading_edit(&video_path).is_some();
     let request_id = uuid::Uuid::new_v4();
     for i in 0..thumbnail_count {
         let time_offset = if thumbnail_count > 1 {
             let raw_offset = (i as f64 / (thumbnail_count - 1) as f64) * duration_seconds;
             // Safety margin: prevent seeking past the last frame
             // Use frame count if available for precise calculation, otherwise use 0.2s margin
-            let safe_duration = if let Some(frame_count) = video_info.frame_count {
+            let safe_duration = if has_leading_edit {
+                duration_seconds - 0.2
+            } else if let Some(frame_count) = video_info.frame_count {
                 if frame_count > 0 && video_info.fps > 0.0 {
                     // Calculate duration of last frame: (frame_count - 1) / fps
                     // Use min to cap at the safe duration, not max
@@ -80,13 +83,7 @@ pub async fn extract_thumbnails(
 
         let output_path = thumb_dir.join(format!("thumb_{request_id}_{i:04}.jpg"));
 
-        let thumbnail_operation = FFmpegOperation::Thumbnail {
-            input: video_path.clone(),
-            output: output_path.clone(),
-            time_offset,
-            width: thumbnail_width,
-        };
-
+        let source = video_path.clone();
         let manager_clone = manager.clone();
         let permit = semaphore.clone().acquire_owned().await.unwrap();
         let callback_clone = progress_callback.clone();
@@ -94,34 +91,39 @@ pub async fn extract_thumbnails(
         let task = tokio::spawn(async move {
             // Hold permit until task completes
             let _permit = permit;
-            let result = manager_clone
-                .execute_operation(thumbnail_operation, OperationPriority::Low)
-                .await;
-            match result {
-                Ok(OperationResult::Success(_)) => {
-                    if output_path.exists() {
-                        if let Some(cb) = callback_clone {
-                            cb(i as u32, output_path.clone());
-                        }
-                        Some(output_path)
-                    } else {
-                        println!("Warning: Thumbnail {} was not created", i);
-                        None
+            let operation = FFmpegOperation::Thumbnail {
+                input: source.clone(), output: output_path.clone(), time_offset, width: thumbnail_width,
+            };
+            let generate = async move {
+                #[cfg(target_os = "macos")]
+                if has_leading_edit {
+                    let bytes = tokio::task::spawn_blocking(move || super::native_frame::extract(
+                        &source.to_string_lossy(), time_offset * 1000.0, thumbnail_width, false,
+                    )).await?.map_err(anyhow::Error::msg)?;
+                    return Ok(Some(bytes));
+                }
+                match manager_clone.execute_operation(operation, OperationPriority::Low).await? {
+                    OperationResult::Success(_) => Ok(None::<Vec<u8>>),
+                    OperationResult::Timeout => Err(anyhow!("Thumbnail generation timed out")),
+                    OperationResult::Error(error) => Err(anyhow!(error)),
+                }
+            };
+            match generate.await {
+                Ok(Some(bytes)) => {
+                    if let Err(error) = tokio::fs::write(&output_path, bytes).await {
+                        eprintln!("Could not save thumbnail {i}: {error}");
+                        return None;
                     }
                 }
-                Ok(OperationResult::Timeout) => {
-                    println!("Warning: Thumbnail {} generation timed out", i);
-                    None
-                }
-                Ok(OperationResult::Error(err)) => {
-                    println!("Warning: Thumbnail {} generation failed: {}", i, err);
-                    None
-                }
-                Err(e) => {
-                    println!("Warning: Failed to queue thumbnail {} generation: {}", i, e);
-                    None
+                Ok(None) => {}
+                Err(error) => {
+                    eprintln!("Could not generate thumbnail {i}: {error}");
+                    return None;
                 }
             }
+            if !output_path.exists() { return None; }
+            if let Some(cb) = callback_clone { cb(i, output_path.clone()); }
+            Some(output_path)
         });
 
         thumbnail_tasks.push(task);

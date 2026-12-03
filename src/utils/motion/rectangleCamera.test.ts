@@ -30,3 +30,11 @@ it('preserves legacy poses when rectangle data is absent',()=>{
     expect(previewCameraFramePose([2,.7,.3,0,0,0,0],window,128,64)).toEqual(expected);
   }
 });
+
+it('keeps display framing clamped when unified motion supplies a window rectangle',()=>{
+  for (const center of [.05,.5,.95]) {
+    const expected=previewCameraPose(2,center,.5,false,128,64);
+    const withRectangle=previewCameraFramePose([2,center,.5,-.7,-.4,2.4,1.7],false,128,64);
+    expect(withRectangle).toEqual(expected);
+  }
+});

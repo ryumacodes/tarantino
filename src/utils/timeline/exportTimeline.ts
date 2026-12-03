@@ -20,5 +20,7 @@ export function exportTimeline(state: {
   if (end <= state.trimStart) throw new Error('Select a nonempty video range before exporting.');
   // Native trim bounds use whole milliseconds. Round outward so a fractional
   // selection survives transport without dropping either selected endpoint.
-  return { timeline_clips: clips, trim_start: Math.floor(state.trimStart), trim_end: Math.ceil(end) };
+  return { timeline_clips: clips, trim_start: Math.floor(state.trimStart), trim_end: Math.ceil(end),
+    timeline_start_ms: Number.isInteger(state.trimStart) ? undefined : state.trimStart,
+    timeline_end_ms: Number.isInteger(end) ? undefined : end };
 }

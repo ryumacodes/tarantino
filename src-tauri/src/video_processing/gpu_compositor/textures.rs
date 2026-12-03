@@ -76,11 +76,7 @@ impl GpuCompositor {
             return;
         }
 
-        let source = if let Some(pyramid) = &self.source_pyramid {
-            pyramid.texture()
-        } else if self.mask_placement.is_some() {
-            self.mask_stage.as_ref().expect("Mask stage initialized").texture()
-        } else { &self.source_texture };
+        let source = self.sampled_source();
         let source_view = source.create_view(&wgpu::TextureViewDescriptor::default());
         let output_view = self
             .output_texture
@@ -332,19 +328,19 @@ impl GpuCompositor {
             let intensity = config.shadow_intensity;
             let offset_x = config.shadow_offset_x as i32;
             let offset_y = config.shadow_offset_y as i32;
-            let content_w = config.input_width as i32;
-            let content_h = config.input_height as i32;
-            let cx = (config.content_offset_x + config.input_offset_x) as i32 + offset_x;
-            let cy = (config.content_offset_y + config.input_offset_y) as i32 + offset_y;
+            let content_w = config.input_width;
+            let content_h = config.input_height;
+            let cx = config.content_offset_x + config.input_offset_x + f64::from(offset_x);
+            let cy = config.content_offset_y + config.input_offset_y + f64::from(offset_y);
             let corner_radius = config.corner_radius;
 
             // Cast the fitted recording silhouette, excluding layout letterboxing.
             let mut shadow_mask = vec![0.0f32; (out_w * out_h) as usize];
             for y in 0..out_h as i32 {
                 for x in 0..out_w as i32 {
-                    let lx = x - cx;
-                    let ly = y - cy;
-                    if lx >= 0 && lx < content_w && ly >= 0 && ly < content_h {
+                    let lx = f64::from(x) - cx;
+                    let ly = f64::from(y) - cy;
+                    if lx >= 0.0 && lx < content_w && ly >= 0.0 && ly < content_h {
                         let alpha = Self::rounded_corner_alpha(
                             lx as f32,
                             ly as f32,

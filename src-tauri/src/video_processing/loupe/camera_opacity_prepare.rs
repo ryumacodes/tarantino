@@ -7,6 +7,10 @@ use crate::{cursor_renderer::CursorEvent,video_processing::{
 use crate::cursor_renderer::SpringConfig;
 use anyhow::{Result,bail};
 
+pub(crate) fn has_active_lens(blocks: &[ZoomBlock]) -> bool {
+    blocks.iter().any(|block| block.loupe.is_some() && !block.is_disabled)
+}
+
 pub fn prepare_camera_opacity(
     blocks:&[ZoomBlock],events:&[CursorEvent],source:(u32,u32),duration_ms:u64,
     spring:SpringConfig,settings:&ExportSettings,config:&GpuCompositorConfig,
@@ -14,10 +18,16 @@ pub fn prepare_camera_opacity(
     prepared_activity:Option<&crate::video_processing::camera_activity::Tracks>,
 )->Result<CameraOpacityTimeline> {
     let count=(duration_ms as f64*120.0/1000.0).ceil() as usize;
-    let has_lens=blocks.iter().any(|b|b.loupe.is_some() && !b.is_disabled);
-    if has_lens && camera_motion.len()!=count {bail!("Camera overlap requires a complete 120 Hz camera trajectory");}
-    let (targets,animated)=prepare::target_and_animated_trajectories(
-        blocks,events,source,duration_ms,spring,settings,prepared_activity)?;
+    let lens = if has_active_lens(blocks) {
+        if camera_motion.len() != count { bail!("Camera overlap requires a complete 120 Hz camera trajectory"); }
+        Some(prepare::target_and_animated_trajectories(
+            blocks,events,source,duration_ms,spring,settings,prepared_activity)?)
+    } else {
+        for block in blocks {
+            super::timeline::validate_range(block.start_time_ms, block.end_time_ms)?;
+        }
+        None
+    };
     let cameras=WebcamTimeline::new(settings,config.webcam.clone())?;
     let width=config.output_width as f64;
     let height=config.output_height as f64;
@@ -29,8 +39,8 @@ pub fn prepare_camera_opacity(
         let time=index as f64*1000.0/120.0;
         let mut camera=cameras.motion_target(time,config.output_width,config.output_height,false)
             .unwrap_or(CameraMotionTarget{rect:[0.0;4],opacity:0.0,hidden:true});
-        let target=targets[index];
-        if has_lens && !camera.hidden && target.presence>0.0 && target.radius>0.0 {
+        if let Some(target) = lens.as_ref().map(|(targets, _)| targets[index])
+            .filter(|target| !camera.hidden && target.presence > 0.0 && target.radius > 0.0) {
             let lens=projection::project(target,source,settings.source_crop,video_rect,
                 &camera_motion[index],config.window_mode)?;
             if coverage((lens.center[0] as f64,lens.center[1] as f64),lens.radius as f64,camera.rect)>=0.5 {
@@ -42,7 +52,7 @@ pub fn prepare_camera_opacity(
     let motion=CameraMotionTimeline::new(&motion_targets,spring)?;
     let frames=(0..count).map(|index|{
         let frame=motion.sample(index as f64*1000.0/120.0).expect("complete camera trajectory");
-        CameraOpacity{stage:frame.opacity,lens_content:(1.0-animated[index].presence).clamp(0.0,1.0),
+        CameraOpacity{stage:frame.opacity,lens_content:lens.as_ref().map_or(1.0, |(_, animated)| (1.0-animated[index].presence).clamp(0.0,1.0)),
             rect:Some([frame.rect[0]/width,frame.rect[1]/height,frame.rect[2]/width,frame.rect[3]/height])}
     }).collect();
     Ok(CameraOpacityTimeline::from_frames(duration_ms,frames))

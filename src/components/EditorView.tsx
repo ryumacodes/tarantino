@@ -1,3 +1,6 @@
+import { isNotesShortcut } from '../utils/capture/notesShortcut';
+import { addEffect } from '@react-three/fiber';
+import { previewPlaybackStart } from '../utils/timeline/playbackStart';
 import { isMacRuntime } from '../utils/platform';
 import {maskExportPayload} from "../utils/masks/export";
 import {captionExportPayload} from '../utils/captions/exportRaster';
@@ -14,7 +17,7 @@ import VideoPreviewPanel from './editor/VideoPreviewPanel';
 import PropertiesPanel from './editor/PropertiesPanel';
 import ProfessionalTimeline from './editor/ProfessionalTimeline';
 import { EditorShortcutOverlays, type EditorShortcutAction } from './editor/EditorShortcutOverlays';
-import { useEditorStore } from '../stores/editor';
+import { DEFAULT_VISUAL_SETTINGS, useEditorStore } from '../stores/editor';
 import '../styles/dracula-theme.css';
 import { timelineDuration } from '../utils/timeline/previewTimeline';
 import { exportTimeline } from '../utils/timeline/exportTimeline';
@@ -138,6 +141,7 @@ const EditorView: React.FC<EditorViewProps> = ({ onClose }) => {
           always_use_pointer: visualSettings.alwaysUsePointer ?? false,
           color: visualSettings.cursorColor ?? '#ffffff',
           highlight_color: visualSettings.cursorHighlightColor ?? '#ff6b6b',
+          ripple_size: visualSettings.rippleSize ?? 0.04,
           ripple_color: visualSettings.cursorRippleColor ?? '#64b4ff',
           shadow_intensity: visualSettings.cursorShadowIntensity ?? 30,
           trail_enabled: visualSettings.cursorTrailEnabled ?? false,
@@ -152,13 +156,13 @@ const EditorView: React.FC<EditorViewProps> = ({ onClose }) => {
           rotate_while_moving: visualSettings.rotateCursorWhileMoving ?? false,
           rotation_mode: visualSettings.cursorRotationMode ?? "horizontal",
           rotation_intensity: visualSettings.rotationIntensity ?? 50,
-          hide_when_idle: visualSettings.hideCursorWhenIdle ?? true,
-          idle_timeout: visualSettings.idleTimeout ?? 3000,
+          hide_when_idle: visualSettings.hideCursorWhenIdle ?? DEFAULT_VISUAL_SETTINGS.hideCursorWhenIdle,
+          idle_timeout: visualSettings.idleTimeout ?? DEFAULT_VISUAL_SETTINGS.idleTimeout,
           stop_at_end: visualSettings.stopCursorAtEnd ?? false,
           stop_duration_ms: visualSettings.stopCursorDuration ?? 0,
           shake_threshold: visualSettings.removeCursorShakes ? visualSettings.shakesThreshold : 0,
           loop_to_start: visualSettings.loopCursorPosition ?? false,
-          loop_duration_ms: 500,
+          loop_duration_ms: visualSettings.loopDurationMs,
         },
         background_audio: exportBackgroundAudio(audioSettings.backgroundAudio),
         audio_settings: {
@@ -197,11 +201,12 @@ const EditorView: React.FC<EditorViewProps> = ({ onClose }) => {
         webcam_mirrored: visualSettings.webcamMirrored ?? false,
       };
 
-      const shortcuts = await shortcutExportPayload({...storeState,
-        trimStart:exportConfig.trim_start,trimEnd:exportConfig.trim_end},
+      const overlayState = { ...storeState, trimStart: exportConfig.timeline_start_ms ?? exportConfig.trim_start,
+        trimEnd: exportConfig.timeline_end_ms ?? exportConfig.trim_end };
+      const shortcuts = await shortcutExportPayload(overlayState,
         dimensions.width,dimensions.height,exportConfig.frame_rate);
-      const masks = maskExportPayload({...storeState,trimStart:exportConfig.trim_start,trimEnd:exportConfig.trim_end},exportConfig.frame_rate);
-      const captions = await captionExportPayload({...storeState,trimStart:exportConfig.trim_start,trimEnd:exportConfig.trim_end},
+      const masks = maskExportPayload(overlayState,exportConfig.frame_rate);
+      const captions = await captionExportPayload(overlayState,
         dimensions.width,dimensions.height,exportConfig.frame_rate);
       const { listen } = await import('@tauri-apps/api/event');
       unlisten = await listen<{ current: number; total: number; percentage: number }>('export:progress', (event) => {
@@ -265,6 +270,10 @@ const EditorView: React.FC<EditorViewProps> = ({ onClose }) => {
   }, []);
 
   const runShortcutAction = (action: EditorShortcutAction) => {
+    if (!isExporting && (action === 'enable-zooms' || action === 'disable-zooms')) {
+      useEditorStore.getState().setAllZoomsDisabled(action === 'disable-zooms');
+    }
+    if (!isExporting && action === 'remove-zooms') useEditorStore.getState().removeAllZoomRanges();
     if (action === 'export') handleExport();
     if (action === 'play-pause') handlePlayPause();
     if (action === 'shortcuts') setShortcutsOpen(true);
@@ -276,7 +285,6 @@ const EditorView: React.FC<EditorViewProps> = ({ onClose }) => {
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) return;
       const key = event.key.toLowerCase();
 
       if (event.key === 'Escape') {
@@ -286,13 +294,15 @@ const EditorView: React.FC<EditorViewProps> = ({ onClose }) => {
         return;
       }
 
+      if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) return;
+
       if (event.metaKey && !event.ctrlKey && !event.altKey && key === '/') {
         event.preventDefault();
         setShortcutsOpen((open) => !open);
       } else if (event.metaKey && !event.ctrlKey && !event.altKey && key === 'k') {
         event.preventDefault();
         setCommandOpen((open) => !open);
-      } else if (event.metaKey && event.altKey && !event.ctrlKey && key === '/') {
+      } else if (isNotesShortcut(event)) {
         event.preventDefault();
         setNotesOpen((open) => !open);
       } else if (event.metaKey && event.altKey && event.ctrlKey && key === 'f') {
@@ -314,17 +324,30 @@ const EditorView: React.FC<EditorViewProps> = ({ onClose }) => {
     if (!isPlaying) return;
     let frame = 0;
     let last = performance.now();
-    const tick = (now: number) => {
+    const advance = (now: number) => {
+      if (now <= last) return;
       const state = useEditorStore.getState();
+      if (!state.isPlaying) return;
       const end = timelineDuration(state);
-      const next = Math.min(end, state.currentTime + Math.max(0, now - last));
+      const delta = previewPlaybackStart.elapsed(state.playbackRevision, now, now - last);
       last = now;
-      state.setCurrentTime(next, 'playback');
-      if (next >= end) { state.setIsPlaying(false); return; }
-      frame = requestAnimationFrame(tick);
+      const next = Math.min(end, state.currentTime + delta);
+      if (next !== state.currentTime) state.setCurrentTime(next, 'playback');
+      if (next >= end) state.setIsPlaying(false);
+    };
+    // On macOS the scene can draw before the editor's animation callback.
+    // Both receive the same refresh timestamp. Publish it before sampling a
+    // picture and keep the editor callback for periods without a scene draw.
+    const unsubscribe = isMacRuntime ? addEffect(advance) : undefined;
+    const tick = (now: number) => {
+      advance(now);
+      if (useEditorStore.getState().isPlaying) frame = requestAnimationFrame(tick);
     };
     frame = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(frame);
+    return () => {
+      unsubscribe?.();
+      cancelAnimationFrame(frame);
+    };
   }, [isPlaying]);
 
   // Format the recorded date for the status bar
@@ -403,6 +426,7 @@ const EditorView: React.FC<EditorViewProps> = ({ onClose }) => {
 
       <EditorShortcutOverlays
         commandOpen={commandOpen}
+        isExporting={isExporting}
         shortcutsOpen={shortcutsOpen}
         notesOpen={notesOpen}
         flags={flags}

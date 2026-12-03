@@ -87,6 +87,7 @@ pub struct CursorFrameState {
     pub circle_hl_x: f32,
     pub circle_hl_y: f32,
     pub trail_count: f32,
+    pub earlier_clicks: Option<Box<[[f32; 3]; 2]>>, // newest first: age in ms, x, y
     trail_points: Option<std::sync::Arc<[TrailPoint]>>,
 }
 
@@ -103,17 +104,45 @@ impl CursorFrameState {
         }
     }
 
+    /// Recent presses and their ages use the recording clock. The camera is
+    /// evaluated at the presentation sample so an expanding effect stays anchored.
+    pub(super) fn apply_click_effect(&mut self, presses: &[rotation::MotionPoint], time: f64,
+        effect: &str, camera: Option<&ZoomFrameState>) {
+        let lifetime = match effect { "circle" => 450.0, "ripple" => 1000.0, _ => return };
+        for (index, press) in presses.iter().rev().take(3).enumerate() {
+            let age = time - press.time_ms;
+            if age > lifetime { break; }
+            let [x,y] = camera.map_or([press.x,press.y], |pose| pose.display_position(press.x,press.y));
+            let progress = (age / lifetime) as f32;
+            if index > 0 {
+                self.earlier_clicks.get_or_insert_with(Default::default)[index-1] = [age as f32,x as f32,y as f32];
+            } else if effect == "ripple" {
+                (self.ripple_progress,self.ripple_x,self.ripple_y) = (progress,x as f32,y as f32);
+            } else if age < lifetime {
+                (self.circle_hl_progress,self.circle_hl_x,self.circle_hl_y) = (progress,x as f32,y as f32);
+            }
+        }
+    }
+
     pub(crate) fn set_visibility(&mut self, opacity:f32, blur:f32, trail_opacity:f32) {
-        if self.opacity.clamp(0.0,1.0)!=opacity.clamp(0.0,1.0) {
-            if let Some(points)=self.trail_points.as_mut() {
-                let count=points.len();
+        if let Some(points)=self.trail_points.as_mut() {
+            let count=points.len();
+            let alpha_at=|index: usize| index as f32/count as f32*trail_opacity*opacity.clamp(0.0,1.0);
+            // Interpolation carries the lower sample's trail but interpolates body opacity.
+            // Check the stored ramp before copying a shared history.
+            if points.last().is_some_and(|last| last.alpha != alpha_at(count-1)) {
                 for (index,point) in std::sync::Arc::make_mut(points).iter_mut().enumerate() {
-                    point.alpha=index as f32/count as f32*trail_opacity*opacity.clamp(0.0,1.0);
+                    point.alpha=alpha_at(index);
                 }
             }
         }
         self.opacity=opacity;
         self.fade_blur_radius=blur;
+    }
+
+    pub(super) fn set_trail(&mut self, points: std::sync::Arc<[TrailPoint]>) {
+        self.trail_count = points.len() as f32;
+        self.trail_points = Some(points);
     }
 
     pub fn trail_points(&self) -> &[TrailPoint] {
@@ -284,7 +313,7 @@ pub(crate) fn simulate_cursor_frames_until<T>(
 ) -> Vec<T> {
     simulate_cursor_frames_checked(events,spring_config,fps,duration_ms,zoom_trajectory,
         cursor_settings,start_ms,zoom_fps,rotation_keys,typing,planned,pressed,until_ms,None,false,project)
-        .expect("Cursor simulation without cancellation cannot fail")
+        .expect("Cursor simulation without cancellation cannot fail").0
 }
 
 pub(crate) fn simulate_cursor_frames_checked<T>(
@@ -304,10 +333,10 @@ pub(crate) fn simulate_cursor_frames_checked<T>(
     check: Option<&dyn Fn() -> anyhow::Result<()>>,
     defer_visibility: bool,
     project: impl Fn(&CursorFrameState) -> T,
-) -> anyhow::Result<Vec<T>> {
+) -> anyhow::Result<(Vec<T>, Vec<rotation::MotionPoint>)> {
     if let Some(check) = check { check()?; }
     if !fps.is_finite() || fps <= 0.0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let output_end = until_ms.unwrap_or(duration_ms).min(duration_ms);
     let output_count =
@@ -359,18 +388,12 @@ pub(crate) fn simulate_cursor_frames_checked<T>(
     let motion_events=looped_events.as_deref().unwrap_or(events);
     let loop_start_ms=motion_events.last().map_or(duration_ms,|event|event.timestamp_ms);
 
-    // Track click events
-    let click_events: Vec<(u64, f64, f64)> = motion_events
-        .iter()
-        .filter(|e| e.is_click)
-        .map(|e| (e.timestamp_ms, e.x, e.y))
-        .collect();
-
-    let mut last_click_time: Option<u64> = None;
-    let mut active_ripple: Option<(f64, f64, u64)> = None;
-    let mut active_circle_hl: Option<(f64, f64, u64)> = None;
-    let ripple_duration_frames = (0.6 * CAMERA_SIMULATION_FPS) as u64;
-    let circle_hl_duration_frames = (0.3 * CAMERA_SIMULATION_FPS) as u64;
+    // A partial preview can present between its last sample and the next tick.
+    let click_end = start_ms as f64 + output_count as f64 * 1000.0 / fps;
+    let click_events: Vec<_> = events.iter().filter(|event| {
+        event.is_click && event.timestamp_ms <= freeze_time_ms && (event.timestamp_ms as f64) <= click_end
+            && (!loop_to_start || event.timestamp_ms < loop_start_ms)
+    }).map(|e| rotation::MotionPoint { time_ms: e.timestamp_ms as f64, x: e.x, y: e.y }).collect();
 
     let mut visibility = visibility::VisibilityTimeline::new();
 
@@ -384,11 +407,15 @@ pub(crate) fn simulate_cursor_frames_checked<T>(
     let mut trail_history: Vec<(f64, f64)> = Vec::with_capacity(trail_length);
     let mut trail_cache: Option<(u64, f32, std::sync::Arc<[TrailPoint]>)> = None;
 
+    let visibility_events = if hide_when_idle { motion_events } else { events };
     let visibility_targets = |time: f64| {
-        let count = events.partition_point(|event| event.timestamp_ms as f64 <= time.min(freeze_time_ms as f64));
-        let latest = count.checked_sub(1).map(|index| &events[index]);
-        (latest.is_some(), hide_when_idle && latest.is_some_and(|event| time-event.timestamp_ms as f64>idle_timeout_ms),
-            typing.is_some_and(|active| active(time)))
+        let activity_time = time.min(freeze_time_ms as f64);
+        let has_pointer = visibility_events.first().is_some_and(|event| event.timestamp_ms as f64 <= activity_time);
+        let idle = hide_when_idle && {
+            let count = visibility_events.partition_point(|event| event.timestamp_ms as f64 <= activity_time);
+            count > 0 && time - visibility_events[count - 1].timestamp_ms as f64 > idle_timeout_ms
+        };
+        (has_pointer, idle, typing.is_some_and(|active| active(time)))
     };
     let mut previous_sample: Option<CursorFrameState> = None;
     for frame_num in 0..=total_frames {
@@ -398,38 +425,22 @@ pub(crate) fn simulate_cursor_frames_checked<T>(
         let time_ms = ((frame_num as f64 * 1000.0) / CAMERA_SIMULATION_FPS) as u64;
         let time_ms_f = frame_num as f64 * 1000.0 / CAMERA_SIMULATION_FPS;
 
-        // Find target cursor position
         let effective_time_ms = time_ms.min(freeze_time_ms);
-        let (target_x, target_y) = find_target_at_time(motion_events, effective_time_ms);
-
-        // Use actual input activity, not interpolated motion toward a future event.
-        // A stationary click also wakes the pointer after an idle fade.
-        let event_count = events.partition_point(|event| event.timestamp_ms <= effective_time_ms);
-        let latest_event = event_count.checked_sub(1).map(|index| &events[index]);
-
-        // Apply spring physics
-        if planned.is_none() { spring_x = spring_step(
-            spring_x.value,
-            target_x,
-            spring_x.velocity,
-            spring_config,
-            dt,
-        );
-        spring_y = spring_step(
-            spring_y.value,
-            target_y,
-            spring_y.velocity,
-            spring_config,
-            dt,
-        ); }
-
-        let position=planned.map_or([spring_x.value,spring_y.value],|sample|sample(time_ms_f));
+        let has_recorded_event = events.first().is_some_and(|event| event.timestamp_ms <= effective_time_ms);
+        let position = if let Some(sample) = planned {
+            sample(time_ms_f)
+        } else {
+            let (target_x, target_y) = find_target_at_time(motion_events, effective_time_ms);
+            spring_x = spring_step(spring_x.value, target_x, spring_x.velocity, spring_config, dt);
+            spring_y = spring_step(spring_y.value, target_y, spring_y.velocity, spring_config, dt);
+            [spring_x.value, spring_y.value]
+        };
         let mut cursor_x = position[0];
         let mut cursor_y = position[1];
 
         let [mut rendered_opacity, mut fade_blur_radius] = if defer_visibility { [1.0, 0.0] }
             else { visibility.sample(time_ms_f, &visibility_targets) };
-        if latest_event.is_none() { rendered_opacity=0.0; fade_blur_radius=0.0; }
+        if !has_recorded_event { rendered_opacity=0.0; fade_blur_radius=0.0; }
 
         // Rotation
         let dx = cursor_x - last_x_position;
@@ -450,98 +461,22 @@ pub(crate) fn simulate_cursor_frames_checked<T>(
             }
         }
 
-        // Transform through zoom if active
-        if let Some(trajectory) = zoom_trajectory {
-            if !trajectory.is_empty() {
-                let tidx = ((time_ms_f * zoom_fps / 1000.0 + 1e-7).floor() as usize)
-                    .min(trajectory.len() - 1);
-                let zs = &trajectory[tidx];
-                [cursor_x,cursor_y] = zs.display_position(cursor_x,cursor_y);
-            }
-        }
+        // Click indicators stay on their source point while the camera pans or zooms.
+        let zoom = zoom_trajectory.as_ref().and_then(|frames| {
+            let index = (time_ms_f * zoom_fps / 1000.0 + 1e-7).floor() as usize;
+            frames.get(index).or_else(|| frames.last())
+        });
+        let display_position = |x, y| zoom.map_or([x, y], |frame| frame.display_position(x, y));
+        [cursor_x, cursor_y] = display_position(cursor_x, cursor_y);
 
         // Update trail (post-zoom positions)
-        if trail_enabled && latest_event.is_some() && frame_num % 2 == 0 {
+        if trail_enabled && has_recorded_event && frame_num % 2 == 0 {
             // A fixed 60 Hz history keeps trail duration independent of output fps.
             trail_history.push((cursor_x, cursor_y));
             while trail_history.len() > trail_length {
                 trail_history.remove(0);
             }
         }
-
-        // Check for click
-        let allow_click_effects = (!stop_at_end || time_ms <= freeze_time_ms)
-            && (!loop_to_start || time_ms < loop_start_ms);
-        let click_at_time = if allow_click_effects {
-            // Events are ordered. Find the first non-expired click rather than
-            // rescanning the recording's complete click history at every frame.
-            let first =
-                click_events.partition_point(|(t, _, _)| time_ms >= *t && time_ms - *t >= 100);
-            click_events
-                .get(first)
-                .filter(|(t, _, _)| time_ms >= *t && *t <= freeze_time_ms)
-        } else {
-            None
-        };
-        let is_clicking = click_at_time.is_some();
-
-        if let Some((click_time, exact_x, exact_y)) = click_at_time {
-            if last_click_time.map_or(true, |t| *click_time > t + 100) {
-                // Transform effect position through zoom
-                let mut rx = *exact_x;
-                let mut ry = *exact_y;
-                if let Some(trajectory) = zoom_trajectory {
-                    if !trajectory.is_empty() {
-                        let tidx = ((time_ms_f * zoom_fps / 1000.0 + 1e-7).floor() as usize)
-                            .min(trajectory.len() - 1);
-                        let zs = &trajectory[tidx];
-                        [rx,ry] = zs.display_position(rx,ry);
-                    }
-                }
-                if click_effect == "ripple" {
-                    active_ripple = Some((rx, ry, frame_num));
-                }
-                if click_effect == "circle" {
-                    active_circle_hl = Some((rx, ry, frame_num));
-                }
-                last_click_time = Some(*click_time);
-            }
-        }
-
-        // Compute ripple progress
-        let (ripple_progress, ripple_x, ripple_y) = if let Some((rx, ry, start)) = active_ripple {
-            let elapsed = frame_num - start;
-            if elapsed < ripple_duration_frames {
-                (
-                    elapsed as f32 / ripple_duration_frames as f32,
-                    rx as f32,
-                    ry as f32,
-                )
-            } else {
-                active_ripple = None;
-                (0.0, 0.0, 0.0)
-            }
-        } else {
-            (0.0, 0.0, 0.0)
-        };
-
-        // Compute circle highlight progress
-        let (circle_hl_progress, circle_hl_x, circle_hl_y) =
-            if let Some((cx, cy, start)) = active_circle_hl {
-                let elapsed = frame_num - start;
-                if elapsed < circle_hl_duration_frames {
-                    (
-                        elapsed as f32 / circle_hl_duration_frames as f32,
-                        cx as f32,
-                        cy as f32,
-                    )
-                } else {
-                    active_circle_hl = None;
-                    (0.0, 0.0, 0.0)
-                }
-            } else {
-                (0.0, 0.0, 0.0)
-            };
 
         // Build only the neighboring samples needed for the next output frame.
         let next_sample = (start_ms as f64 * CAMERA_SIMULATION_FPS / 1000.0
@@ -593,15 +528,9 @@ pub(crate) fn simulate_cursor_frames_checked<T>(
             opacity: rendered_opacity as f32,
             fade_blur_radius: fade_blur_radius as f32,
             rotation: rotation as f32,
-            is_clicking: if is_clicking { 1.0 } else { 0.0 },
-            ripple_progress,
-            ripple_x,
-            ripple_y,
-            circle_hl_progress,
-            circle_hl_x,
-            circle_hl_y,
             trail_count: trail_count as f32,
             trail_points,
+            ..Default::default()
         };
         while positions.len() < output_count {
             let sample_time = start_ms as f64 + positions.len() as f64 * 1000.0 / fps;
@@ -615,9 +544,23 @@ pub(crate) fn simulate_cursor_frames_checked<T>(
             };
             if !defer_visibility {
                 let [opacity, blur] = visibility.sample(sample_time, &visibility_targets);
-                let has_pointer = visibility_targets(sample_time).0;
-                sampled.opacity = if has_pointer { opacity as f32 } else { 0.0 };
-                sampled.fade_blur_radius = if has_pointer { blur as f32 } else { 0.0 };
+                let has_pointer = visibility_events.first().is_some_and(|event|
+                    event.timestamp_ms as f64 <= sample_time.min(freeze_time_ms as f64));
+                sampled.set_visibility(if has_pointer { opacity as f32 } else { 0.0 },
+                    if has_pointer { blur as f32 } else { 0.0 }, trail_opacity as f32);
+            }
+            // A click starts at its recorded time, including presses between simulation ticks.
+            let count = click_events.partition_point(|event| event.time_ms <= sample_time);
+            if let Some(click) = count.checked_sub(1).map(|i| click_events[i]) {
+                let age = sample_time - click.time_ms;
+                let accepts_clicks = sample_time <= freeze_time_ms as f64
+                    && (!loop_to_start || sample_time < loop_start_ms as f64);
+                sampled.is_clicking = if accepts_clicks && age < 100.0 { 1.0 } else { 0.0 };
+                let camera = zoom_trajectory.as_ref().and_then(|frames| {
+                    let index = (sample_time * zoom_fps / 1000.0 + 1e-7).floor() as usize;
+                    frames.get(index).or_else(|| frames.last())
+                });
+                sampled.apply_click_effect(&click_events[..count], sample_time, click_effect, camera);
             }
             sampled.press_amount = press_animation.as_ref().map_or(0.0, |animation| animation.at(sample_time) as f32);
             positions.push(project(&sampled));
@@ -627,7 +570,7 @@ pub(crate) fn simulate_cursor_frames_checked<T>(
     }
 
     if let Some(check) = check { check()?; }
-    Ok(positions)
+    Ok((positions, click_events))
 }
 
 fn lerp(a: f64, b: f64, t: f64) -> f64 {

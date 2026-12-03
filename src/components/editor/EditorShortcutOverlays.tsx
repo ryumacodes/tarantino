@@ -1,6 +1,12 @@
 import React, { useMemo, useState } from 'react';
 
+import { useEditorStore } from '../../stores/editor';
+import SpeakerNotes from '../SpeakerNotes';
+
 export type EditorShortcutAction =
+  | 'enable-zooms'
+  | 'disable-zooms'
+  | 'remove-zooms'
   | 'export'
   | 'play-pause'
   | 'shortcuts'
@@ -16,6 +22,7 @@ interface ShortcutItem {
 
 interface EditorShortcutOverlaysProps {
   commandOpen: boolean;
+  isExporting: boolean;
   shortcutsOpen: boolean;
   notesOpen: boolean;
   flags: number[];
@@ -49,6 +56,7 @@ const formatTime = (ms: number) => {
 
 export const EditorShortcutOverlays: React.FC<EditorShortcutOverlaysProps> = ({
   commandOpen,
+  isExporting,
   shortcutsOpen,
   notesOpen,
   flags,
@@ -58,10 +66,20 @@ export const EditorShortcutOverlays: React.FC<EditorShortcutOverlaysProps> = ({
   onAction,
 }) => {
   const [query, setQuery] = useState('');
-  const commands = useMemo(
-    () => EDITOR_SHORTCUTS.filter((item) => item.action && item.label.toLowerCase().includes(query.toLowerCase())),
-    [query]
-  );
+  const blocks = useEditorStore(state => state.zoomAnalysis?.zoom_blocks);
+  const commands = useMemo(() => {
+    const items = EDITOR_SHORTCUTS.filter(item => item.action);
+    if (!isExporting && blocks?.some(block => block.is_disabled)) {
+      items.push({ label: 'Enable all zoom ranges', keys: '', action: 'enable-zooms' });
+    }
+    if (!isExporting && blocks?.some(block => !block.is_disabled)) {
+      items.push({ label: 'Disable all zoom ranges', keys: '', action: 'disable-zooms' });
+    }
+    if (!isExporting) {
+      items.push({ label: 'Remove all zoom ranges', keys: '', action: 'remove-zooms' });
+    }
+    return items.filter(item => item.label.toLowerCase().includes(query.toLowerCase()));
+  }, [blocks, isExporting, query]);
 
   return (
     <>
@@ -95,9 +113,10 @@ export const EditorShortcutOverlays: React.FC<EditorShortcutOverlaysProps> = ({
             />
             <div className="command-list">
               {commands.map((item) => (
-                <button key={item.label} onClick={() => item.action && onAction(item.action)}>
+                <button key={item.label} className={item.action === 'remove-zooms' ? 'destructive' : undefined}
+                  onClick={() => item.action && onAction(item.action)}>
                   <span>{item.label}</span>
-                  <kbd>{item.keys}</kbd>
+                  {item.keys && <kbd>{item.keys}</kbd>}
                 </button>
               ))}
             </div>
@@ -111,7 +130,7 @@ export const EditorShortcutOverlays: React.FC<EditorShortcutOverlaysProps> = ({
             <span>Speaker Notes</span>
             <button onClick={onCloseNotes}>×</button>
           </header>
-          <textarea placeholder="Private notes for your recording..." />
+          <SpeakerNotes />
         </div>
       )}
 

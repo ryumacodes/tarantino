@@ -1,3 +1,4 @@
+import { previewPlaybackStart } from '../../../utils/timeline/playbackStart';
 import { subscribePreviewMute, usePreviewAudioStore } from '../../../stores/previewAudio';
 import { useEffect, useRef, useState } from 'react';
 import { convertFileSrc } from '@tauri-apps/api/core';
@@ -21,7 +22,7 @@ export default function BackgroundAudioPreview() {
     const sync=(retry=false)=>{
       const state=useEditorStore.getState();
       const settings=state.audioSettings.backgroundAudio;
-      if(settings?.path===path)player.sync(state.currentTime,state.isPlaying,{...settings,muted:settings.muted || usePreviewAudioStore.getState().muted},retry,state.playbackRevision);
+      if(settings?.path===path)player.sync(state.currentTime,state.isPlaying && !previewPlaybackStart.waiting(state.playbackRevision),{...settings,muted:settings.muted || usePreviewAudioStore.getState().muted},retry,state.playbackRevision);
     };
     retry.current=()=>{player.retry();sync(true);};
     const ready=()=>sync();

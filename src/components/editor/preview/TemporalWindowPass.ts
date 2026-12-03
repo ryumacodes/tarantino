@@ -1,10 +1,18 @@
 import {
   Camera, GLSL3, Matrix3, Mesh, NoBlending, PlaneGeometry, RawShaderMaterial,
-  Scene, Texture, Vector2, Vector4, WebGLRenderer, WebGLRenderTarget,
+  Scene, Texture, Vector2, Vector3, Vector4, WebGLRenderer, WebGLRenderTarget,
 } from 'three';
 import { shutterMipLevel } from '../../../utils/motion/shutterMipLevel';
 import { LoupePyramid } from './LoupePyramid';
 import { temporalWindowShader } from './shaders/temporalWindow.glsl';
+
+export interface ShutterRipple {
+  clicks: Vector3[];
+  count: number;
+  sourceSize: Vector2;
+  videoWidth: number;
+  size: number;
+}
 
 export interface TemporalWindowInputs {
   source: Texture;
@@ -21,6 +29,7 @@ export interface TemporalWindowInputs {
   cornerRadius: number;
   hasNativeMask: boolean;
   shadowEnabled: boolean;
+  ripple?: ShutterRipple;
   sourceTransform?: Matrix3;
   maskTransform?: Matrix3;
 }
@@ -37,6 +46,8 @@ export class TemporalWindowPass {
     vertexShader: 'precision highp float; in vec3 position; void main(){gl_Position=vec4(position,1.0);}',
     fragmentShader: temporalWindowShader,
     uniforms: {
+      uCircles:{value:Array.from({length:3},()=>new Vector3())},uCircleCount:{value:0},
+      rippleSourceSize:{value:new Vector2(1,1)},uCircleVideoWidth:{value:1},uRippleReads:{value:4},uRippleSize:{value:.04},
       sourceTexture:{value:null},maskTexture:{value:null},shadowTexture:{value:null},
       sourceTransform:{value:new Matrix3()},maskTransform:{value:new Matrix3()},
       outputSize:{value:new Vector2()},inputSize:{value:new Vector2()},baseCenter:{value:new Vector2()},sourceSize:{value:new Vector2()},
@@ -45,15 +56,38 @@ export class TemporalWindowPass {
     },
   });
 
+  private readonly rippleMaterial=this.material.clone();
+  private readonly mesh=new Mesh(this.geometry,this.material);
+
   constructor(width: number,height: number) {
     this.target=new WebGLRenderTarget(width,height,{depthBuffer:false});
     this.target.texture.name='Temporal window foreground';
-    this.scene.add(new Mesh(this.geometry,this.material));
+    this.rippleMaterial.uniforms=this.material.uniforms;
+    this.rippleMaterial.defines={SHUTTER_RIPPLE:1};
+    this.scene.add(this.mesh);
+  }
+
+  prepare(renderer: WebGLRenderer) {
+    // Warm both programs before playback so a press does not compile a shader.
+    this.mesh.material=this.rippleMaterial;
+    try { renderer.compile(this.scene, this.camera); }
+    finally { this.mesh.material=this.material; }
+    renderer.compile(this.scene, this.camera);
   }
 
   render(renderer: WebGLRenderer,width: number,height: number,input: TemporalWindowInputs) {
-    this.target.setSize(width,height);
+    this.mesh.material=input.ripple ? this.rippleMaterial : this.material;
+    const output=this.target;
+    output.setSize(width,height);
     const u=this.material.uniforms;
+    u.uCircleCount.value=input.ripple?.count??0;
+    if(input.ripple) {
+      u.uCircles.value=input.ripple.clicks;
+      u.rippleSourceSize.value.copy(input.ripple.sourceSize);
+      u.uCircleVideoWidth.value=input.ripple.videoWidth;
+      u.uRippleSize.value=input.ripple.size;
+      u.uRippleReads.value=input.playing?4:32;
+    }
     u.sourceTexture.value=input.source;u.maskTexture.value=input.mask;u.shadowTexture.value=input.shadow;
     u.outputSize.value.set(width,height);u.inputSize.value.set(...input.inputSize);
     u.baseCenter.value.set(...input.baseCenter);u.sourceSize.value.set(...input.sourceSize);
@@ -83,14 +117,14 @@ export class TemporalWindowPass {
     const viewport=renderer.getViewport(new Vector4()),scissor=renderer.getScissor(new Vector4());
     const scissorTest=renderer.getScissorTest(),autoClear=renderer.autoClear;
     try {
-      renderer.autoClear=false;renderer.setScissorTest(false);renderer.setRenderTarget(this.target);
+      renderer.autoClear=false;renderer.setScissorTest(false);renderer.setRenderTarget(output);
       renderer.setViewport(0,0,width,height);renderer.render(this.scene,this.camera);
     } finally {
       renderer.autoClear=autoClear;renderer.setRenderTarget(target,face,mip);
       renderer.setViewport(viewport);renderer.setScissor(scissor);renderer.setScissorTest(scissorTest);
     }
-    return this.target.texture;
+    return output.texture;
   }
 
-  dispose() {this.sourcePyramid?.dispose();this.geometry.dispose();this.material.dispose();this.target.dispose();}
+  dispose() {this.sourcePyramid?.dispose();this.geometry.dispose();this.material.dispose();this.rippleMaterial.dispose();this.target.dispose();}
 }

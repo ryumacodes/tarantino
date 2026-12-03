@@ -21,6 +21,7 @@ mod edited_press;
 mod edited_rotation;
 mod angular_spring;
 mod edited_path;
+mod edited_trail;
 pub(crate) mod edited_simulation;
 pub(crate) mod loop_path;
 pub(crate) mod rotation;

@@ -1,3 +1,4 @@
+import { mouseSidecarPath } from '../../../utils/motion/mouseSidecarPath';
 import { PreviewRedraw } from './PreviewRedraw';
 import {CaptionPreviewOverlay} from "./CaptionPreviewOverlay";
 import {ShortcutPreviewOverlay} from "./ShortcutPreviewOverlay";
@@ -12,6 +13,7 @@ import { timelineDuration } from '../../../utils/timeline/previewTimeline';
 import React, { useRef, useState, useEffect, useMemo } from 'react';
 import { Canvas } from '@react-three/fiber';
 import { EffectComposer } from '@react-three/postprocessing';
+import type { EffectComposer as PreviewComposer } from 'postprocessing';
 import { usePreviewAudioStore } from '../../../stores/previewAudio';
 import { useEditorStore } from '../../../stores/editor';
 import { VideoViewer } from './VideoViewer';
@@ -47,8 +49,15 @@ export const VideoPreviewPanel = React.memo(function VideoPreviewPanel({
   showMouseOverlay
 }: VideoPreviewPanelProps) {
   const duration = useEditorStore(timelineDuration);
-  const hasLoupe = useEditorStore(state => state.visualSettings.zoomEffectsEnabled !== false && (state.zoomAnalysis?.zoom_blocks.some(block => block.loupe && !block.is_disabled) ?? false));
+  const zoomBlocks = useEditorStore(state => state.zoomAnalysis?.zoom_blocks);
   const { visualSettings, videoFilePath, displayResolution, outputWidth, outputHeight, hasWebcam } = useEditorStore(useShallow(selectPreviewInputs));
+
+  const hasLoupe = useMemo(() => visualSettings.zoomEffectsEnabled !== false
+    && (zoomBlocks?.some(block => block.loupe && !block.is_disabled) ?? false),
+  [zoomBlocks, visualSettings.zoomEffectsEnabled]);
+  const setComposerQuality = React.useCallback((composer: PreviewComposer | null) => {
+    if (composer) composer.multisampling = isPlaying ? 0 : 8;
+  }, [isPlaying]);
 
   const gpuCamera=hasWebcam && visualSettings.webcamEnabled !== false;
   const cameraSource=useMemo(()=>new CameraPreviewSource(),[]);
@@ -78,17 +87,8 @@ export const VideoPreviewPanel = React.memo(function VideoPreviewPanel({
     planeHeight: 1
   });
 
-  const sidecarPath = useMemo(() => {
-    if (!videoFilePath) return null;
-    const directPath = videoFilePath.replace('.mp4', '.mouse.json');
-    const fileName = videoFilePath.split('/').pop() || '';
-    if (fileName.startsWith('processed_')) {
-      const dir = videoFilePath.substring(0, videoFilePath.lastIndexOf('/'));
-      const originalName = fileName.replace('processed_', '');
-      return `${dir}/${originalName.replace('.mp4', '.mouse.json')}`;
-    }
-    return directPath;
-  }, [videoFilePath]);
+  const cursorSidecar = videoFilePath && showMouseOverlay && !visualSettings.hideCursor
+    ? mouseSidecarPath(videoFilePath) : null;
 
   const handleSeekToEnd = () => {
     onSeek(duration);
@@ -159,6 +159,7 @@ export const VideoPreviewPanel = React.memo(function VideoPreviewPanel({
             <ambientLight intensity={0.5} />
             <pointLight position={[10, 10, 10]} />
             <VideoViewer
+              cursorEffectRef={cursorEffectRef}
               cameraMotionRef={cameraMotionRef}
               showMouseOverlay={showMouseOverlay}
               isPlaying={isPlaying}
@@ -167,8 +168,8 @@ export const VideoPreviewPanel = React.memo(function VideoPreviewPanel({
               videoTransformRef={videoTransformRef}
             />
 
-            {(hasLoupe || visualSettings.motionBlurEnabled || (showMouseOverlay && sidecarPath)) && (
-              <EffectComposer>
+            {(gpuCamera || hasLoupe || visualSettings.motionBlurEnabled || cursorSidecar) && (
+              <EffectComposer ref={setComposerQuality} multisampling={0}>
                 {visualSettings.motionBlurEnabled ? (
                   <MotionBlurEffect
                     panIntensity={visualSettings.motionBlurPanIntensity}
@@ -178,11 +179,11 @@ export const VideoPreviewPanel = React.memo(function VideoPreviewPanel({
                     temporalWindowActive={temporalWindowActive}
                   />
                 ) : <></>}
-                {showMouseOverlay && sidecarPath ? (
+                {cursorSidecar ? (
                   <CursorEffect
                     cameraMotionRef={cameraMotionRef}
                     effectRef={cursorEffectRef}
-                    sidecarPath={sidecarPath}
+                    sidecarPath={cursorSidecar}
                     videoWidth={displayResolution?.width ?? 1920}
                     videoHeight={displayResolution?.height ?? 1080}
                     visible={showMouseOverlay}

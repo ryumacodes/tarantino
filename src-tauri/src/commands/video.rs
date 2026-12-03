@@ -8,8 +8,10 @@ mod edited_cursor;
 mod preview_response;
 pub mod thumbnail_samples;
 pub mod paused_frame;
+pub mod packet_window;
+pub mod audio_page;
 #[cfg(target_os = "macos")]
-mod native_frame;
+use crate::video_processing::native_frame;
 
 use crate::state::UnifiedAppState;
 use crate::video_processing::{ExportSettings, ProcessingProgress, VideoInfo, VideoProcessor};
@@ -236,7 +238,7 @@ mod tests {
         for fixed in [false,true] {
             let response=super::compute_cursor_trajectory(path.to_string_lossy().into_owned(),1000,120,1000,500,
                 1.0,false,2000,false,0,false,None,None,Some(470.0),Some(70.0),Some(3.0),
-                None,None,None, None,None,Some(fixed),Some(false), None, None, None).await.unwrap();
+                None,None,None, None,None,Some(fixed),Some(false), None, None, None,None, None).await.unwrap();
             let frames:Vec<Vec<f32>>=serde_json::from_str(&response).unwrap();
             errors.push((frames[30][0] as f64*1000.0-100.0).abs());
         }
@@ -251,7 +253,7 @@ mod tests {
         std::fs::write(&path,r#"[{"timestamp":0,"x":96,"y":32}]"#).unwrap();
         let crop = crate::video_processing::source_crop::SourceCrop{x:0.5,y:0.0,width:0.5,height:1.0};
         let result = super::compute_cursor_trajectory(path.to_string_lossy().into_owned(),100,60,128,64,
-            1.0,false,2000,false,0,false,None,Some(crop),None,None,None,None,None,None, None,None,None,Some(false), None, None, None).await.unwrap();
+            1.0,false,2000,false,0,false,None,Some(crop),None,None,None,None,None,None, None,None,None,Some(false), None, None, None,None, None).await.unwrap();
         let frames:Vec<Vec<f32>>=serde_json::from_str(&result).unwrap();
         assert!(frames.iter().all(|frame| frame[0]==0.5 && frame[1]==0.5 && frame[2]==1.0));
         std::fs::remove_file(path).unwrap();
@@ -285,7 +287,7 @@ mod tests {
                 Some(tension),
                 Some(friction),
                 Some(mass),
-                None,None,None, None,None,None,Some(false), None, None, None)
+                None,None,None, None,None,None,Some(false), None, None, None,None, None)
             .await
             .unwrap();
             let frames: Vec<Vec<f32>> = serde_json::from_str(&result).unwrap();
@@ -448,7 +450,8 @@ pub async fn extract_audio_waveform(
 
 #[tauri::command]
 pub async fn read_sidecar_file(path: String) -> Result<String, String> {
-    std::fs::read_to_string(&path).map_err(|e| e.to_string())
+    let path = crate::recording::artifacts::resolve_mouse_sidecar(std::path::Path::new(&path));
+    std::fs::read_to_string(path).map_err(|e| e.to_string())
 }
 
 #[derive(serde::Deserialize)]
@@ -488,6 +491,8 @@ pub async fn compute_cursor_trajectory(
     hover: Option<HoverRequest>,
     preview_until_ms: Option<u64>,
     preview_job_id: Option<String>,
+    loop_duration_ms: Option<u64>,
+    include_clicks: Option<bool>,
 ) -> Result<String, String> {
     use crate::cursor_renderer::simulate_cursor_frames_checked;
     use crate::video_processing::export::parse_filtered_cursor_events;
@@ -515,7 +520,8 @@ pub async fn compute_cursor_trajectory(
     let result = tauri::async_runtime::spawn_blocking(move || {
         let check = || control.as_ref().map_or(Ok(()), |control| control.check());
         check().map_err(|error|error.to_string())?;
-        let path = std::path::Path::new(&mouse_json_path);
+        let resolved = crate::recording::artifacts::resolve_mouse_sidecar(std::path::Path::new(&mouse_json_path));
+        let path = resolved.as_path();
         if !path.exists() {
             return Err(format!("Mouse events file not found: {}", mouse_json_path));
         }
@@ -551,7 +557,7 @@ pub async fn compute_cursor_trajectory(
             stop_at_end: Some(stop_cursor_at_end),
             stop_duration_ms: Some(stop_cursor_duration),
             loop_to_start: Some(loop_cursor_position),
-            loop_duration_ms: Some(500),
+            loop_duration_ms: Some(loop_duration_ms.unwrap_or(500)),
             rotation,
             rotate_while_moving,
             rotation_mode,
@@ -567,6 +573,7 @@ pub async fn compute_cursor_trajectory(
             follow_hover: hover.as_ref().map(|request| request.enabled),
             color: Some("#ffffff".to_string()),
             highlight_color: Some("#ff6b6b".to_string()),
+            ripple_size: None,
             ripple_color: Some("#64b4ff".to_string()),
             shadow_intensity: Some(30.0),
         };
@@ -595,7 +602,7 @@ pub async fn compute_cursor_trajectory(
             });
         let position=|time|planned.as_ref().unwrap().at(time);
         let pressed=|time|planned.as_ref().unwrap().pressed_at_source(time,spring.mass!=0.0);
-        let frames = simulate_cursor_frames_checked(
+        let (frames, clicks) = simulate_cursor_frames_checked(
             &events,
             &spring,
             fps as f64,
@@ -611,23 +618,17 @@ pub async fn compute_cursor_trajectory(
             preview_until_ms,
             Some(&check),
             false,
-            |p| {
-                [
-                    p.x,
-                    p.y,
-                    p.opacity,
-                    p.is_clicking,
-                    p.ripple_progress,
-                    p.ripple_x,
-                    p.ripple_y,
-                    p.rotation,
-                    p.fade_blur_radius,
-                    p.press_amount,
-                ]
-            },
+            edited_cursor::preview_row::<f32>,
         ).map_err(|error|error.to_string())?;
         check().map_err(|error|error.to_string())?;
-        preview_response::serialize(&frames, Some(&check))
+        if include_clicks.unwrap_or(false) {
+            let response = edited_cursor::SourceTrajectory {
+                frames: &frames, clicks: &clicks, output_time: false, origin_ms: 0,
+            };
+            preview_response::serialize(&response, Some(&check))
+        } else {
+            preview_response::serialize(&frames, Some(&check))
+        }
     })
     .await
     .map_err(|error| error.to_string()).and_then(|result|result);
@@ -647,7 +648,7 @@ mod cursor_rotation_tests {
         let events=crate::video_processing::export::load_filtered_cursor_events(&path,100,100,0.0);
         for (dynamic, mode) in [(false,None),(true,None),(false,Some("directional")),(true,Some("directional"))] {
             let result=super::compute_cursor_trajectory(path.to_string_lossy().into_owned(),1000,120,100,100,
-                1.0,false,2000,false,0,false,None,None,None,None,None,Some(45.0),Some(dynamic),Some(100.0), mode.map(str::to_owned),None,None,Some(false), None, None, None).await.unwrap();
+                1.0,false,2000,false,0,false,None,None,None,None,None,Some(45.0),Some(dynamic),Some(100.0), mode.map(str::to_owned),None,None,Some(false), None, None, None,None, None).await.unwrap();
             let frames:Vec<Vec<f32>>=serde_json::from_str(&result).unwrap();
             let settings=serde_json::from_value(serde_json::json!({"rotation":45,"rotate_while_moving":dynamic,"rotation_intensity":100,"rotation_mode":mode})).unwrap();
             let points=crate::video_processing::export::load_rotation_points(&path,0.0);
@@ -659,7 +660,7 @@ mod cursor_rotation_tests {
             if dynamic {
                 assert!(frames.iter().any(|p|(p[7]-45.0).abs()>1.0));
                 let resized=super::compute_cursor_trajectory(path.to_string_lossy().into_owned(),1000,120,400,300,
-                    1.0,false,2000,false,0,false,None,None,None,None,None,Some(45.0),Some(true),Some(100.0), mode.map(str::to_owned),None,None,Some(false), None, None, None).await.unwrap();
+                    1.0,false,2000,false,0,false,None,None,None,None,None,Some(45.0),Some(true),Some(100.0), mode.map(str::to_owned),None,None,Some(false), None, None, None,None, None).await.unwrap();
                 let resized:Vec<Vec<f32>>=serde_json::from_str(&resized).unwrap();
                 assert_eq!(frames.iter().map(|p|p[7]).collect::<Vec<_>>(),resized.iter().map(|p|p[7]).collect::<Vec<_>>());
             }

@@ -92,7 +92,7 @@
   animation: dropdownSlideIn 0.2s ease;
 }
 
-.capture-bar__dropdown--settings {
+.capture-bar__panel {
   right: 0;
   left: auto;
   transform: translateX(-20px);
@@ -105,7 +105,7 @@
   border-bottom: 1px solid var(--border);
 }
 
-.capture-bar__dropdown--settings {
+.capture-bar__panel {
   position: fixed;
   top: 68px;
   right: 20px;
@@ -117,7 +117,7 @@
   overflow-y: auto;
 }
 
-.capture-bar__dropdown--settings .capture-settings-compact__dropdown {
+.capture-bar__panel .capture-settings-compact__dropdown {
   position: static;
   width: 100%;
   min-width: 0;
@@ -425,3 +425,20 @@
 .capture-countdown strong { font-variant-numeric: tabular-nums; color: var(--accent); }
 .capture-countdown button { padding: 8px 16px; border: 1px solid var(--border); border-radius: 8px; cursor: pointer; }
 .capture-countdown small { color: var(--text-secondary); margin-left: 8px; }
+
+.capture-bar__panel--utility {
+  width: min(520px, calc(100vw - 40px));
+  max-width: none;
+}
+
+.capture-utility header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.capture-utility h2 { margin: 0; font-size: 16px; }
+.capture-utility header button { padding: 4px 8px; }
+.capture-utility textarea { width: 100%; height: 180px; padding: 12px; resize: none; }

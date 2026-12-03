@@ -4,6 +4,16 @@ import {previewCameraPose} from './previewCamera';
 const layout={width:128,height:128,viewportWidth:128,viewportHeight:128,planeWidth:64,planeHeight:64,size:1,windowMode:true};
 const camera:PreviewCameraMotion={now:previewCameraPose(1.5,.7,.5,true,64,64),before:previewCameraPose(1.2,.3,.5,true,64,64),beforeSourceTime:0,beforeCursorHidden:false,fps:60,continuous:true,timelineTime:16,revision:1};
 const old=[.1,.6,.6,0,0,0,0,-30],now=[.9,.4,.6,0,0,0,0,45];
+it('keeps visible cursor motion while instant camera motion stops its clip trail',()=>{
+ const normal=cursorShutter(now,old,camera,layout,1,1,true,1);
+ const instant=cursorShutter(now,old,{...camera,cameraBlurScale:0},layout,1,1,true,1);
+ expect(instant.active).toBe(true);
+ expect(instant.before).toEqual(normal.before);
+ expect(instant.now).toEqual(normal.now);
+ expect(instant.before).not.toEqual(instant.now);
+ expect(instant.clipBefore).toEqual(instant.clipNow);
+ expect(normal.clipBefore).not.toEqual(normal.clipNow);
+});
 it('projects cursor position and size through the window camera before integrating motion',()=>{
  const value=cursorShutter(now,old,camera,layout,1,1,true,1);
  expect(value.before).toEqual([expect.closeTo(35.84),expect.closeTo(71.68),1.2,-30]);

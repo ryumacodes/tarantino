@@ -59,15 +59,15 @@ export const createZoomActions = (set: SetFn, get: GetFn) => {
     state.webcamKeyframes = state.webcamKeyframes.filter(kf => kf.id !== id);
   }),
 
-  regenerateZooms: async () => {
+  regenerateZooms: async (mode: 'rebuild' | 'restoreDefaults' = 'rebuild') => {
     const { videoFilePath, zoomAnalysis: before } = get();
     if (!videoFilePath) throw new Error('Open a recording first.');
     const current = beginLoad('loadZoomData');
-    const analysis = await invoke<ZoomAnalysis>('regenerate_auto_zoom_data', { videoPath: videoFilePath });
+    const analysis = await invoke<ZoomAnalysis>('regenerate_auto_zoom_data', { videoPath: videoFilePath, clickRangesOnly: mode === 'restoreDefaults' });
     if (!current()) return false;
     if (get().zoomAnalysis !== before) throw new Error('Zooms changed during analysis. Try again to use your latest edits.');
     edit(set, state => {
-      state.zoomAnalysis = mergeRebuiltZooms(analysis,before);
+      state.zoomAnalysis = mode === 'restoreDefaults' ? analysis : mergeRebuiltZooms(analysis,before);
       state.selectedBlockId = null;
       state.zoomLoading = false;
     });
@@ -129,7 +129,7 @@ export const createZoomActions = (set: SetFn, get: GetFn) => {
       };
       Object.assign(block, clampedUpdates);
 
-      if (updates.start_time !== undefined || updates.end_time !== undefined) {
+      if (block.start_time !== before.start_time || block.end_time !== before.end_time) {
         block.timing_adjusted = true;
       }
 
@@ -139,6 +139,44 @@ export const createZoomActions = (set: SetFn, get: GetFn) => {
     });
     const after = get().zoomAnalysis!.zoom_blocks.find(block => block.id === blockId)!;
     rememberEditedZoomStyle(before, after);
+  },
+
+  removeAllZoomRanges: () => edit(set, state => {
+    state.selectedBlockId = null;
+    if (state.zoomAnalysis?.zoom_blocks.length) state.zoomAnalysis.zoom_blocks = [];
+  }),
+
+  setAllZoomsDisabled: (disabled: boolean) => {
+    if (!get().zoomAnalysis?.zoom_blocks.some(block => Boolean(block.is_disabled) !== disabled)) return;
+    edit(set, state => {
+      for (const block of state.zoomAnalysis!.zoom_blocks) {
+        if (Boolean(block.is_disabled) !== disabled) block.is_disabled = disabled;
+      }
+    });
+  },
+
+  duplicateZoomBlock: (blockId: string) => {
+    const { duration, zoomAnalysis } = get();
+    const source = zoomAnalysis?.zoom_blocks.find(block => block.id === blockId);
+    if (!source || !zoomAnalysis) return;
+    const start = source.end_time;
+    let limit = duration;
+    for (const block of zoomAnalysis.zoom_blocks) {
+      if (block.id === blockId || block.end_time <= start) continue;
+      limit = Math.min(limit, block.start_time);
+    }
+    if (limit - start < MIN_ZOOM_DURATION_MS) return;
+    const length = Math.max(MIN_ZOOM_DURATION_MS, start - source.start_time);
+    const copy = structuredClone(source);
+    copy.id = crypto.randomUUID();
+    copy.start_time = start;
+    copy.end_time = Math.min(start + length, limit);
+    copy.timing_adjusted = true;
+    for (const center of copy.centers ?? []) center.time += start - source.start_time;
+    edit(set, state => {
+      state.zoomAnalysis!.zoom_blocks.push(copy);
+      state.zoomAnalysis!.zoom_blocks.sort((a, b) => a.start_time - b.start_time);
+    });
   },
 
   deleteZoomBlock: (blockId: string) => edit(set, (state) => {
@@ -173,7 +211,12 @@ export const createZoomActions = (set: SetFn, get: GetFn) => {
       end_time: Math.min(block.end_time, state.duration),
     };
 
-    state.zoomAnalysis.zoom_blocks.push(clampedBlock);
+    const blocks = state.zoomAnalysis.zoom_blocks;
+    // Older overlapping ranges resolve ties in project order.
+    const overlaps = blocks.some(existing => existing.start_time < clampedBlock.end_time
+      && clampedBlock.start_time < existing.end_time);
+    const next = overlaps ? -1 : blocks.findIndex(existing => existing.start_time >= clampedBlock.end_time);
+    blocks.splice(next < 0 ? blocks.length : next, 0, clampedBlock);
   }),
 
   splitZoomBlockAtTime: (blockId: string, time: number) => edit(set, (state) => {
@@ -274,30 +317,23 @@ export const createZoomActions = (set: SetFn, get: GetFn) => {
       if (!current()) return;
       const rawData = JSON.parse(sidecarContent);
 
-      let rawEvents: any[];
-      let displayWidth = 1920;
-      let displayHeight = 1080;
-      let scaleFactor = 1.0;
-      let recordingArea: { x: number; y: number; width: number; height: number } | null = null;
-      let screenWidth: number | null = null;
-      let screenHeight: number | null = null;
+      const rawEvents: any[] = Array.isArray(rawData) ? rawData : rawData.mouse_events;
+      if (!Array.isArray(rawEvents)) throw new Error('Invalid sidecar format');
 
-      let captureMode: 'display' | 'window' | null = null;
-
-      if (Array.isArray(rawData)) {
-        rawEvents = rawData;
-      } else if (rawData.mouse_events) {
-        rawEvents = rawData.mouse_events;
-        displayWidth = rawData.display_width || 1920;
-        displayHeight = rawData.display_height || 1080;
-        scaleFactor = rawData.scale_factor || 1.0;
-        recordingArea = rawData.recording_area || null;
-        captureMode = rawData.capture_mode || null;
-        screenWidth = rawData.screen_width ?? null;
-        screenHeight = rawData.screen_height ?? null;
-      } else {
-        throw new Error('Invalid sidecar format');
-      }
+      // Legacy sidecars can contain just pointer samples. A restored project
+      // still owns the coordinate system in which those samples were recorded.
+      const saved = get();
+      const declaredMode = rawData.capture_mode;
+      const sameMode = !declaredMode || declaredMode === saved.captureMode;
+      const captureMode = declaredMode ?? saved.captureMode;
+      const displayWidth = rawData.display_width || (sameMode && saved.displayResolution?.width) || 1920;
+      const displayHeight = rawData.display_height || (sameMode && saved.displayResolution?.height) || 1080;
+      const scaleFactor = rawData.scale_factor || (sameMode && saved.scaleFactor) || 1;
+      const recordingArea = rawData.recording_area !== undefined
+        ? rawData.recording_area : sameMode ? saved.recordingArea : null;
+      const screenResolution = rawData.screen_width && rawData.screen_height
+        ? { width: rawData.screen_width, height: rawData.screen_height }
+        : sameMode ? saved.screenResolution : null;
 
       const data: MouseEventData[] = rawEvents.map((e: any) => {
         const event = e.base || e;
@@ -332,18 +368,10 @@ export const createZoomActions = (set: SetFn, get: GetFn) => {
         state.recordingArea = recordingArea;
         state.captureMode = captureMode;
 
-        if (captureMode === 'window' && state.videoWidth && state.videoHeight) {
-          // Window recordings: displayResolution = window dims (used for cursor normalization).
-          // screenResolution = host display dims (used for proportional sizing on the canvas).
-          state.displayResolution = { width: state.videoWidth, height: state.videoHeight };
-          state.screenResolution = (screenWidth && screenHeight)
-            ? { width: screenWidth, height: screenHeight }
-            : null;
-          // Loading input metadata must preserve the user's saved layout choices.
-        } else {
-          state.displayResolution = { width: displayWidth, height: displayHeight };
-          state.screenResolution = null;
-        }
+        state.displayResolution = captureMode === 'window' && state.videoWidth && state.videoHeight
+          ? { width: state.videoWidth, height: state.videoHeight }
+          : { width: displayWidth, height: displayHeight };
+        state.screenResolution = captureMode === 'window' ? screenResolution : null;
       });
     } catch (error) {
       if (!current()) return;

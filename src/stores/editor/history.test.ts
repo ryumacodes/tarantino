@@ -533,7 +533,7 @@ it.each([null, 'zoom'])('undoes and redoes a targeted split (%s) in one step', (
 });
 
 
-it.each([99,100,1900,1901])('enforces the zoom split minimum at source time %s without no-op history', (time) => {
+it.each([99,99.75,100,100.25,1899.75,1900,1900.25,1901])('enforces the zoom split minimum at source time %s without no-op history', (time) => {
   useEditorStore.setState({ zoomAnalysis: { total_clicks: 0, session_duration: 2000,
     config: { enabled: true, zoom_factor: 2, zoom_duration: 2000, min_click_spacing: 500 },
     zoom_blocks: [{ id: 'zoom', start_time: 0, end_time: 2000, zoom_factor: 2,
@@ -541,10 +541,10 @@ it.each([99,100,1900,1901])('enforces the zoom split minimum at source time %s w
   }});
   splitTimelineAtTime(useEditorStore.getState(), time, 'zoom');
   const state = useEditorStore.getState();
-  const allowed = time === 100 || time === 1900;
+  const allowed = time >= 100 && time <= 1900;
   expect(state.zoomAnalysis?.zoom_blocks).toHaveLength(allowed ? 2 : 1);
   expect(state.canUndo).toBe(allowed);
-  if (allowed) expect(state.zoomAnalysis?.zoom_blocks.map(b => b.end_time-b.start_time).sort((a,b)=>a-b)).toEqual([100,1900]);
+  if (allowed) expect(state.zoomAnalysis?.zoom_blocks.map(b => [b.start_time,b.end_time])).toEqual([[0,time],[time,2000]]);
 });
 
 

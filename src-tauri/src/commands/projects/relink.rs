@@ -24,10 +24,12 @@ fn validate_replacement(document: &ProjectDocument, path: &Path, info: &VideoInf
             return Err(format!("Move the companion recording file alongside the video: {}",file.display()));
         }
     }
-    if state["captureMode"].as_str().is_some() && !nonempty(&files.mouse()) {
+    if state["captureMode"].as_str().is_some() && !nonempty(&crate::recording::artifacts::resolve_mouse_sidecar(&files.mouse())) {
         return Err("Move the companion mouse recording alongside the video before relinking.".into());
     }
-    if state["hasWebcam"].as_bool()==Some(true) && !nonempty(&files.webcam_mp4()) && !nonempty(&files.webcam_webm()) {
+    let camera = files.project_camera();
+    if state["hasWebcam"].as_bool()==Some(true) && !nonempty(&camera.webcam_mp4()) && !nonempty(&camera.webcam_webm())
+        && !nonempty(&camera.legacy_webcam_dir().join("webcam.webm")) {
         return Err("Move the companion camera recording alongside the video before relinking.".into());
     }
     Ok(())
@@ -68,6 +70,16 @@ async fn relink_recording(root: &Path, project_id: &str, recording_path: &str) -
     let replacement=Path::new(&recording_path).canonicalize().map_err(|e|format!("Cannot open replacement recording: {e}"))?;
     if !replacement.is_file() { return Err("Select a recording file.".into()); }
     let info=VideoProcessor::new().map_err(|e|e.to_string())?.get_video_info(&replacement).await.map_err(|e|e.to_string())?;
+    // Older projects saved the encoded dimensions before applying a track's quarter turn.
+    let saved = document.state["videoWidth"].as_u64().zip(document.state["videoHeight"].as_u64());
+    if info.width != info.height && saved == Some((u64::from(info.height), u64::from(info.width))) {
+        let (encoded, displayed) = crate::video_processing::display_dimensions::probe(&replacement)
+            .map_err(|error| error.to_string())?;
+        if encoded == (info.height, info.width) && displayed == (info.width, info.height) {
+            document.state["videoWidth"] = info.width.into();
+            document.state["videoHeight"] = info.height.into();
+        }
+    }
     validate_replacement(&document,&replacement,&info)?;
     let current=read_project(&path)?;
     if serde_json::to_vec(&current).map_err(|e|e.to_string())? != original {
@@ -131,6 +143,12 @@ mod tests {
         assert!(validate_replacement(&doc,path,&metadata).unwrap_err().contains("companion"));
         doc.state["hasMicrophone"]=json!(false);doc.state["hasWebcam"]=json!(true);
         assert!(validate_replacement(&doc,path,&metadata).unwrap_err().contains("camera"));
+        let root = tempfile::tempdir().unwrap();
+        let moved = root.path().join("processed_take.one.mp4");
+        let camera = root.path().join("take.one.sidecar");
+        std::fs::create_dir(&camera).unwrap();
+        std::fs::write(camera.join("webcam.webm"), b"footage").unwrap();
+        assert!(validate_replacement(&doc,&moved,&metadata).is_ok());
     }
     #[tokio::test]
     #[ignore = "requires FFmpeg and FFprobe"]
@@ -151,6 +169,17 @@ mod tests {
         let restored=read_project(&project_path(&root,&id).unwrap()).unwrap();
         assert_eq!(restored.state["videoFilePath"],moved.canonicalize().unwrap().to_string_lossy().as_ref());
         assert_eq!(restored.state["trimEnd"],4000);
+        // A legacy project describes the coded landscape raster of a portrait movie.
+        let rotated = root.join("moved/portrait.mp4");
+        let status = std::process::Command::new(crate::ffmpeg::binary("ffmpeg"))
+            .args(["-v", "error", "-display_rotation", "90", "-i"]).arg(&moved)
+            .args(["-c", "copy"]).arg(&rotated).status().unwrap();
+        assert!(status.success());
+        write_project(&root,&id,&doc).unwrap();
+        relink_recording(&root,&id,&rotated.to_string_lossy()).await.unwrap();
+        let portrait = read_project(&project_path(&root,&id).unwrap()).unwrap();
+        assert_eq!(portrait.state["videoWidth"],720);
+        assert_eq!(portrait.state["videoHeight"],1280);
         std::fs::remove_dir_all(root).unwrap();
     }
 

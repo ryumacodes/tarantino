@@ -45,7 +45,9 @@ it('preserves an explicit trim beyond source duration after slow motion', () => 
 it('serializes fractional speed-edited trims as nonempty integer-millisecond bounds', () => {
   const result=exportTimeline({...state,trimStart:1000/24,trimEnd:1001/24});
   expect(result.trim_start).toBe(41);
+  expect(result.timeline_start_ms).toBe(1000/24);
   expect(result.trim_end).toBe(42);
+  expect(result.timeline_end_ms).toBe(1001/24);
   expect(Number.isSafeInteger(result.trim_start)).toBe(true);
   expect(Number.isSafeInteger(result.trim_end)).toBe(true);
   expect(result.timeline_clips?.[0].sourceOut).toBe(1000);

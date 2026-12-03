@@ -6,8 +6,6 @@ import { useEditorStore } from '../../stores/editor';
 import { resolveCursorSpring } from '../../utils/motion/cursorStyle';
 import type {
   MouseEvent as CursorMouseEvent,
-  Ripple,
-  CircleHighlight,
   TrailPosition,
   CursorSpringState,
   MouseCursorOverlayProps
@@ -70,7 +68,7 @@ const MouseCursorOverlay: React.FC<MouseCursorOverlayProps> = ({
     cursorTrailOpacity,
     cursorStyle,
     hideCursor,
-    loopCursorPosition,
+    loopCursorPosition, loopDurationMs,
     clickEffect,
     cursorRotation,
     rotateCursorWhileMoving,
@@ -88,11 +86,7 @@ const MouseCursorOverlay: React.FC<MouseCursorOverlayProps> = ({
   const targetCursor = useRef<{ x: number; y: number; isClicking: boolean } | null>(null);
   const lastMoveTime = useRef(0);
   const cursorOpacity = useRef(1);
-  const ripples = useRef<Ripple[]>([]);
-  const circleHighlights = useRef<CircleHighlight[]>([]);
-  const rippleIdCounter = useRef(0);
   const lastFrameTime = useRef(performance.now());
-  const lastClickState = useRef(false);
   const trailHistory = useRef<TrailPosition[]>([]);
   const horizontalVelocity = useRef(0);
   const lastXPosition = useRef(0);
@@ -242,28 +236,9 @@ const MouseCursorOverlay: React.FC<MouseCursorOverlayProps> = ({
     loadMouseEventsFromSidecar();
   }, [sidecarPath, filterShakes, shakesThreshold, storeMouseEvents, convertStoreEvents, videoWidth, videoHeight, applyCrop]);
 
-  // Spawn effects
-  const spawnRipple = useCallback((x: number, y: number) => {
-    if (clickEffect !== 'ripple') return;
-    ripples.current.push({
-      id: rippleIdCounter.current++,
-      x, y,
-      startTime: performance.now(),
-      duration: 600,
-    });
-    if (ripples.current.length > 10) ripples.current = ripples.current.slice(-10);
-  }, [clickEffect]);
-
-  const spawnCircleHighlight = useCallback((x: number, y: number) => {
-    if (clickEffect !== 'circle') return;
-    circleHighlights.current.push({
-      id: rippleIdCounter.current++,
-      x, y,
-      startTime: performance.now(),
-      duration: 300,
-    });
-    if (circleHighlights.current.length > 10) circleHighlights.current = circleHighlights.current.slice(-10);
-  }, [clickEffect]);
+  const presses = useMemo(() => mouseEvents
+    .filter(event => event.event_type.ButtonPress)
+    .sort((a, b) => a.timestamp - b.timestamp), [mouseEvents]);
 
   // Main animation loop
   useEffect(() => {
@@ -316,18 +291,14 @@ const MouseCursorOverlay: React.FC<MouseCursorOverlayProps> = ({
         }
       }
 
-      // Check for clicks
-      const clickEvents = mouseEvents.filter(event =>
-        Math.abs(event.timestamp - currentTime) < 100 &&
-        (event.event_type.ButtonPress || event.event_type.ButtonRelease)
-      );
-      const isClicking = clickEvents.some(event => event.event_type.ButtonPress);
-
-      if (isClicking && !lastClickState.current && closestEvent) {
-        spawnRipple(closestEvent.x, closestEvent.y);
-        spawnCircleHighlight(closestEvent.x, closestEvent.y);
+      let lo = 0;
+      let hi = presses.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (presses[mid].timestamp <= currentTime) lo = mid + 1;
+        else hi = mid;
       }
-      lastClickState.current = isClicking;
+      const isClicking = lo > 0 && currentTime - presses[lo - 1].timestamp < 100;
 
       // Calculate target position
       let targetX = closestEvent?.x || 0;
@@ -335,7 +306,7 @@ const MouseCursorOverlay: React.FC<MouseCursorOverlayProps> = ({
 
       // Loop cursor position
       if (loopCursorPosition && firstMoveEvent.current && duration > 0) {
-        const loopDuration = 500;
+        const loopDuration = loopDurationMs;
         if (timeBeforeEnd < loopDuration && timeBeforeEnd > 0) {
           const progress = 1 - (timeBeforeEnd / loopDuration);
           targetX = lerp(targetX, firstMoveEvent.current.x, progress);
@@ -382,8 +353,6 @@ const MouseCursorOverlay: React.FC<MouseCursorOverlayProps> = ({
 
       const editor = useEditorStore.getState();
       if (hideCursor || previewSample(editor, editor.currentTime).hideCursor) {
-        ripples.current = [];
-        circleHighlights.current = [];
         trailHistory.current = [];
         animationFrame = requestAnimationFrame(animate);
         return;
@@ -403,18 +372,18 @@ const MouseCursorOverlay: React.FC<MouseCursorOverlayProps> = ({
         ctx.clip();
       }
 
-      // Draw ripples
-      if (clickEffect === 'ripple') {
-        ripples.current = ripples.current.filter(ripple =>
-          drawRipple(ctx, ripple, now, cursorScale, cursorRippleColor, transform)
-        );
-      }
-
-      // Draw circle highlights
-      if (clickEffect === 'circle') {
-        circleHighlights.current = circleHighlights.current.filter(circle =>
-          drawCircleHighlight(ctx, circle, now, cursorScale, cursorHighlightColor, transform)
-        );
+      if (clickEffect !== 'none') {
+        const lifetime = clickEffect === 'circle' ? 450 : 1000;
+        for (let i = Math.max(0, lo - 3); i < lo; i++) {
+          const press = presses[i];
+          if (currentTime - press.timestamp >= lifetime) continue;
+          const effect = { id: i, x: press.x, y: press.y, startTime: press.timestamp, duration: lifetime };
+          if (clickEffect === 'circle') {
+            drawCircleHighlight(ctx, effect, currentTime, cursorHighlightColor, videoWidth, videoHeight, editor.visualSettings.sourceCrop, transform);
+          } else {
+            drawRipple(ctx, effect, currentTime, cursorScale, cursorRippleColor, transform);
+          }
+        }
       }
 
       // Draw cursor
@@ -481,8 +450,8 @@ const MouseCursorOverlay: React.FC<MouseCursorOverlayProps> = ({
     hideCursorWhenIdle, idleTimeout, cursorSpeedPreset, cursorMotionStyle, cursorColor,
     cursorHighlightColor, cursorRippleColor, cursorShadowIntensity,
     cursorTrailEnabled, cursorTrailLength, cursorTrailOpacity,
-    spawnRipple, spawnCircleHighlight, cursorStyle, hideCursor,
-    effectiveCursorStyle, loopCursorPosition,
+    presses, cursorStyle, hideCursor,
+    effectiveCursorStyle, loopCursorPosition, loopDurationMs,
     clickEffect, cursorRotation, rotateCursorWhileMoving,
     rotationIntensity, stopCursorAtEnd, stopCursorDuration, duration,
     videoTransform

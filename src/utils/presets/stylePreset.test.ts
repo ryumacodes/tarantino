@@ -55,3 +55,20 @@ it('preserves camera and zoom visibility while rejecting malformed values',()=>{
  expect(parseStylePreset(JSON.parse(JSON.stringify(preset))).visual).toMatchObject({webcamEnabled:false,zoomEffectsEnabled:false});
  for(const key of ['webcamEnabled','zoomEffectsEnabled']) expect(()=>parseStylePreset({...preset,visual:{...preset.visual,[key]:'false'}})).toThrow(key);
 });
+
+it('preserves ripple sizes including zero and supplies the default for older styles',()=>{
+ const preset=captureStylePreset(useEditorStore.getState(),'Ripple','id');
+ for(const rippleSize of [0,0.12,1]) {
+  expect(parseStylePreset({...preset,visual:{...preset.visual,rippleSize}}).visual.rippleSize).toBe(rippleSize);
+ }
+ const legacy={...preset.visual,rippleSize:undefined};
+ expect(parseStylePreset({...preset,visual:legacy}).visual.rippleSize).toBe(0.04);
+ expect(()=>parseStylePreset({...preset,visual:{...preset.visual,rippleSize:1.1}})).toThrow('rippleSize');
+});
+
+it('restores legacy enabled loops at half a second and preserves saved loop timing', () => {
+  const preset = captureStylePreset(useEditorStore.getState(), 'Loop', 'id');
+  const visual = { ...preset.visual, loopCursorPosition: true };
+  expect(parseStylePreset({ ...preset, visual: { ...visual, loopDurationMs: undefined } }).visual.loopDurationMs).toBe(500);
+  expect(parseStylePreset({ ...preset, visual: { ...visual, loopDurationMs: 2400 } }).visual.loopDurationMs).toBe(2400);
+});

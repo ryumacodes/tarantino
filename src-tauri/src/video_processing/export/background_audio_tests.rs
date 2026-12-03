@@ -20,7 +20,7 @@ fn soundtrack_is_encoded_alone_mixed_or_separate_without_double_trimming(){
         run(Command::new(crate::ffmpeg::binary("ffmpeg")).args(["-v","error","-f","lavfi","-i",&format!("sine=frequency={hz}:sample_rate=48000:duration={duration}"),"-c:a","pcm_f32le"]).arg(path));
     }
     for with_mic in [false,true] {for dual in [false,true] {for volume in [0.5,0.0] {
-        let prepared=PreparedBackgroundAudio::new(&root,&music,750.0,1000.0,volume,&ExportControl::default()).unwrap();
+        let prepared=PreparedBackgroundAudio::new(&root,&music,750.0,999.2578125,volume,&ExportControl::default()).unwrap();
         let tracks=AudioTrackFiles{mic:with_mic.then(||mic.clone()),system:None,background:Some(prepared.path.clone())};
         let settings:ExportSettings=serde_json::from_value(serde_json::json!({"format":"mp4","quality":"low","codec":"h264",
             "trim_start":750,"trim_end":1750,"audio_settings":{"dual_track":dual}})).unwrap();
@@ -31,10 +31,15 @@ fn soundtrack_is_encoded_alone_mixed_or_separate_without_double_trimming(){
         let output=child.wait_with_output().unwrap();assert!(output.status.success(),"{}",String::from_utf8_lossy(&output.stderr));
         let probe:serde_json::Value=serde_json::from_slice(&run(Command::new(crate::ffmpeg::binary("ffprobe")).args(["-v","error","-select_streams","a","-show_streams","-of","json"]).arg(&path))).unwrap();
         let count=if with_mic && dual {2}else{1};assert_eq!(probe["streams"].as_array().unwrap().len(),count);
+        if !with_mic || dual {
+            let music_stream = &probe["streams"][count - 1];
+            assert_eq!(music_stream["time_base"], "1/48000");
+            assert_eq!(music_stream["duration_ts"], 47964);
+        }
         for index in 0..count {
             let bytes=run(Command::new(crate::ffmpeg::binary("ffmpeg")).args(["-v","error","-i"]).arg(&path).args(["-map",&format!("0:a:{index}"),"-ac","1","-ar","48000","-f","f32le","pipe:1"]));
             let samples:Vec<f32>=bytes.chunks_exact(4).map(|b|f32::from_le_bytes(b.try_into().unwrap())).collect();
-            assert!((48000..=49024).contains(&samples.len()));
+            assert!((47964..=49024).contains(&samples.len()));
             let has_music=!with_mic || !dual || index==1;
             let has_mic=with_mic && (!dual || index==0);
             assert!((amplitude(&samples,880.0)-if has_music {0.125*volume}else{0.0}).abs()<0.012);

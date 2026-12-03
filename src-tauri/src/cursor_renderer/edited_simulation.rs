@@ -35,7 +35,7 @@ pub(crate) fn simulate_with_planned_path_until(
 )->Vec<CursorFrameState> {
     simulate_with_planned_path_checked(events,physical,timeline,recording,spring,settings,
         source_zoom,fps,activity,planned,animation_fps,until_ms,None)
-        .expect("Edited cursor simulation without cancellation cannot fail")
+        .expect("Edited cursor simulation without cancellation cannot fail").0
 }
 
 pub(crate) fn simulate_with_planned_path_checked(
@@ -43,7 +43,7 @@ pub(crate) fn simulate_with_planned_path_checked(
     spring:&SpringConfig,settings:&CursorSettings,source_zoom:&Option<Vec<ZoomFrameState>>,fps:f64,
     activity:Option<&super::typing_activity::TypingActivity>,planned:Option<&super::planner::runtime::Prepared>,animation_fps:f64,
     until_ms:Option<u64>,check:Option<&dyn Fn()->anyhow::Result<()>>,
-)->anyhow::Result<Vec<CursorFrameState>> {
+)->anyhow::Result<(Vec<CursorFrameState>, Vec<MotionPoint>)> {
     if let Some(check)=check {check()?;}
     let output_end=until_ms.map_or(timeline.duration_ms, |end| (end as f64).min(timeline.duration_ms));
     let press_animation=planned.and_then(|p|super::edited_press::build(timeline,recording,animation_fps,
@@ -62,6 +62,16 @@ pub(crate) fn simulate_with_planned_path_checked(
     let freeze_time=if settings.stop_at_end.unwrap_or(false) {
         (timeline.duration_ms-settings.stop_duration_ms.unwrap_or(0) as f64).max(0.0)
     } else {timeline.duration_ms};
+    // Idle visibility uses the same source window and synthetic return event as loop motion.
+    let loop_activity = if settings.loop_to_start.unwrap_or(false) && settings.hide_when_idle.unwrap_or(false) {
+        let boundary = |time| super::planner::press_window::boundary(timeline, time, std::path::Path::new(recording));
+        boundary(0.0).zip(boundary(loop_cutoff.max(0.0))).map(|(start, end)| {
+            let times: Vec<_> = events.iter().map(|e| e.timestamp_ms as f64).collect();
+            super::planner::source_window::select(&times, start, end, true, |t| *t, |_, t| t)
+        })
+    } else {
+        None
+    };
     let visibility_targets=|time:f64| {
         let mapped_time=time.min(freeze_time);
         let index=segments.partition_point(|segment|segment.motion.output_end_ms<=mapped_time);
@@ -71,13 +81,37 @@ pub(crate) fn simulate_with_planned_path_checked(
         let motion=&segment.motion;
         if mapped_time<motion.output_start_ms {return (false,false,false);}
         let source=motion.source_start_ms+(mapped_time.min(motion.output_end_ms)-motion.output_start_ms)*motion.rate;
-        let count=events.partition_point(|event|event.timestamp_ms as f64<=source);
-        let latest=count.checked_sub(1).map(|index|&events[index]);
-        let idle=settings.hide_when_idle.unwrap_or(false) && latest.is_some_and(|event|
-            source-event.timestamp_ms as f64+(time-freeze_time).max(0.0)*motion.rate>settings.idle_timeout.unwrap_or(2000) as f64);
+        let latest = if let Some(times) = &loop_activity {
+            let count = times.partition_point(|&time| time <= source);
+            count.checked_sub(1).map(|i| times[i])
+        } else {
+            let count = events.partition_point(|event| event.timestamp_ms as f64 <= source);
+            count.checked_sub(1).map(|i| events[i].timestamp_ms as f64)
+        };
+        let idle=settings.hide_when_idle.unwrap_or(false) && latest.is_some_and(|last|
+            source-last+(time-freeze_time).max(0.0)*motion.rate>settings.idle_timeout.unwrap_or(2000) as f64);
         (latest.is_some(),idle,activity.is_some_and(|a|a.active(source)))
     };
+    let mut trails = super::edited_trail::TrailRun::for_timeline(timeline, settings);
     let mut visibility=super::simulation::visibility::VisibilityTimeline::new();
+
+    let click_effect = settings.click_effect.as_deref().unwrap_or("ripple");
+    let mut presses = Vec::new();
+    if matches!(click_effect, "circle" | "ripple") {
+        let looped = settings.loop_to_start.unwrap_or(false);
+        let end_time = if looped { loop_cutoff.max(0.0) } else { timeline.duration_ms };
+        let source_at = |time| super::planner::press_window::boundary(timeline, time, std::path::Path::new(recording));
+        let start = source_at(0.0).or_else(|| segments.first().map(|s| s.motion.source_start_ms));
+        let end = source_at(end_time).or_else(|| segments.iter().rev()
+            .find(|s| s.motion.output_start_ms <= end_time).map(|s| s.motion.source_end_ms));
+        if let Some((start, end)) = start.zip(end) {
+            presses.extend(super::planner::source_window::timed(events, start, end, looped, |e| e.timestamp_ms as f64)
+                .filter(|(_, e)| e.is_click)
+                .map(|(time_ms, e)| MotionPoint { time_ms, x: e.x, y: e.y }));
+            // The synthetic return can precede a retimed opening on reversed selections.
+            if looped { presses.sort_by(|a, b| a.time_ms.total_cmp(&b.time_ms)); }
+        }
+    }
     for segment in &segments {
         if let Some(check)=check {check()?;}
         let motion=&segment.motion;
@@ -86,7 +120,13 @@ pub(crate) fn simulate_with_planned_path_checked(
         if start>=output_end {break;}
         let end=motion.output_end_ms;
         let duration=(end-start).ceil() as u64;
+        let trail_index = trails.partition_point(|trail| trail.ends_before(start));
+        let trail = trails.get_mut(trail_index).filter(|trail| trail.contains(start));
         let mut local=settings.clone();
+        // The simulation still computes pointer press state on the output clock.
+        // Generate the separate visual effect at the exact source time below.
+        local.click_effect = Some("none".into());
+        if trail.is_some() { local.trail_enabled = Some(false); }
         // The closing behavior belongs to the edited output, not every cut.
         local.loop_to_start=Some(false);
         local.rotate_while_moving=Some(false);
@@ -129,33 +169,51 @@ pub(crate) fn simulate_with_planned_path_checked(
         let typing = |time| activity.is_some_and(|a| a.active(motion.source_start_ms + time * motion.rate));
         let position=|time|planned.unwrap().at(start+time);
         let local_end=until_ms.map(|_| ((output_end-start).max(0.0)+1000.0/CAMERA_SIMULATION_FPS).ceil() as u64);
-        let frames=super::simulation::simulate_cursor_frames_checked(&local_events,&local_spring,CAMERA_SIMULATION_FPS,duration,
+        let (frames, _)=super::simulation::simulate_cursor_frames_checked(&local_events,&local_spring,CAMERA_SIMULATION_FPS,duration,
             &local_zoom,&local,0,CAMERA_SIMULATION_FPS,None,activity.map(|_| &typing as &dyn Fn(f64)->bool),
             planned.map(|_|&position as &dyn Fn(f64)->[f64;2]),None,local_end,check,true,Clone::clone)?;
         let first=(start*fps/1000.0-1e-7).ceil().max(0.0) as usize;
         let last=(end*fps/1000.0-1e-7).ceil().max(0.0) as usize;
+        let sample_at = |time: f64| {
+            let local_time = time - start;
+            let position = (local_time * CAMERA_SIMULATION_FPS / 1000.0).max(0.0);
+            let position = if (position-position.round()).abs()<1e-7 {position.round()} else {position};
+            let sample = position.floor() as usize;
+            let frame = frames.get(sample)?;
+            let mut result = frames.get(sample+1).map_or_else(||frame.clone(),
+                |next|frame.interpolate(next,(position-sample as f64) as f32));
+            if let Some(planned) = planned {
+                let mut position = planned.at(time);
+                let source_time = motion.source_start_ms+local_time*motion.rate;
+                if let Some(zoom) = source_zoom.as_ref().and_then(|frames|
+                    crate::video_processing::zoom_trajectory::sample_camera_frame(frames,source_time)) {
+                    position=zoom.display_position(position[0],position[1]);
+                }
+                result.x=position[0] as f32;
+                result.y=position[1] as f32;
+            }
+            Some(result)
+        };
+        if let Some(trail) = trail {
+            trail.collect(start, end.min(output_end), |time| {
+                if time < motion.points.first()?.time_ms { return None; }
+                sample_at(time).map(|f| [f.x, f.y])
+            });
+        }
         for index in first..last.min(output.len()) {
             if index % 256 == 0 {
                 if let Some(check)=check {check()?;}
             }
-            let local_time=index as f64*1000.0/fps-start;
-            let position = (local_time * CAMERA_SIMULATION_FPS / 1000.0).max(0.0);
-            let position = if (position-position.round()).abs()<1e-7 {position.round()} else {position};
-            let sample = position.floor() as usize;
-            if let Some(frame)=frames.get(sample) {
-                output[index]=frames.get(sample+1).map_or_else(||frame.clone(),
-                    |next|frame.interpolate(next,(position-sample as f64) as f32));
-                if let Some(planned) = planned {
-                    let mut position = planned.at(index as f64*1000.0/fps);
-                    let source_time = motion.source_start_ms+local_time*motion.rate;
-                    if let Some(zoom) = source_zoom.as_ref().and_then(|frames|
-                        crate::video_processing::zoom_trajectory::sample_camera_frame(frames,source_time)) {
-                        position=zoom.display_position(position[0],position[1]);
-                    }
-                    output[index].x=position[0] as f32;
-                    output[index].y=position[1] as f32;
+            let time=index as f64*1000.0/fps;
+            if let Some(frame) = sample_at(time) {
+                output[index] = frame;
+                let source = motion.source_start_ms + (time-start)*motion.rate;
+                let count = presses.partition_point(|event| event.time_ms <= source);
+                if count > 0 && source - presses[count-1].time_ms <= 1000.0 {
+                    let camera = source_zoom.as_ref().and_then(|frames|
+                        crate::video_processing::zoom_trajectory::sample_camera_frame(frames,source));
+                    output[index].apply_click_effect(&presses[..count], source, click_effect, camera.as_ref());
                 }
-                let time=index as f64*1000.0/fps;
                 if let Some(rotation)=rotation.as_mut() {output[index].rotation=rotation.at(time);}
                 let [opacity,blur]=visibility.sample(time,&visibility_targets);
                 let has_pointer=visibility_targets(time).0;
@@ -166,7 +224,8 @@ pub(crate) fn simulate_with_planned_path_checked(
         }
     }
     if let Some(check)=check {check()?;}
-    Ok(output)
+    for trail in trails { trail.apply(&mut output, fps, settings); }
+    Ok((output, presses))
 }
 
 #[cfg(test)]
@@ -277,6 +336,52 @@ mod tests {
     }
 
     #[test]
+    fn trail_positions_follow_output_time_across_a_fractional_speed_change() {
+        let clips = [clip("a",0.0,0.0,253.5,1.0),clip("b",253.5,253.5,400.0,2.0)];
+        let events = [CursorEvent{timestamp_ms:0,x:0.0,y:0.1,is_click:false,is_release:false},
+            CursorEvent{timestamp_ms:1054,x:1.0,y:0.9,is_click:false,is_release:false}];
+        let settings = serde_json::json!({"trail_enabled":true,"trail_length":15});
+        let preview = run(&clips,&events,settings.clone(),653.5);
+        let timeline = EditTimeline::build(&clips,0.0,653.5).unwrap();
+        for fps in [24.0,30.0,60.0,120.0] {
+            let output = simulate(&events,&[],&timeline,"recording.mp4",
+                &SpringConfig{tension:170.0,friction:30.0,mass:0.0},
+                &serde_json::from_value(settings.clone()).unwrap(),&None,fps);
+            for (index, frame) in output.iter().enumerate() {
+                let time = index as f64 * 1000.0 / fps;
+                if time < 253.5 { continue; }
+                let last_tick = (time * 60.0 / 1000.0 + 1e-7).floor() as usize;
+                let trail = frame.trail_points();
+                assert_eq!(trail.len(),15,"fps {fps} at {time}ms");
+                for (point,tick) in trail.iter().zip(last_tick+1-15..=last_tick) {
+                    assert!((point.x-preview[tick*2].x).abs()<1e-6);
+                    assert!((point.y-preview[tick*2].y).abs()<1e-6);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fractional_backward_cut_restarts_trail_on_the_edited_sample_grid() {
+        let cut = 600.5;
+        let clips = [clip("first",0.0,0.0,cut,1.0),clip("repeat",cut,100.0,350.0,1.0)];
+        let events = [CursorEvent{timestamp_ms:0,x:0.0,y:0.1,is_click:false,is_release:false},
+            CursorEvent{timestamp_ms:1000,x:1.0,y:0.9,is_click:false,is_release:false}];
+        let frames = run(&clips, &events, serde_json::json!({"trail_enabled":true}), 950.5);
+        for index in 73..93 {
+            let time = index as f64 * 1000.0 / 120.0;
+            let ticks = ((time - cut) * 60.0 / 1000.0).floor() as usize + 1;
+            let points = frames[index].trail_points();
+            assert_eq!(points.len(), ticks);
+            for (tick, point) in points.iter().enumerate() {
+                let sample = (cut * 120.0 / 1000.0).ceil() as usize + tick * 2;
+                assert!((point.x - frames[sample].x).abs() < 1e-6);
+                assert!((point.y - frames[sample].y).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
     fn repeated_source_runs_at_output_speed_with_hidden_gap_and_reset_trails() {
         let events=[CursorEvent{ is_release: false,timestamp_ms:0,x:0.0,y:0.5,is_click:false},CursorEvent{ is_release: false,timestamp_ms:1000,x:1.0,y:0.5,is_click:false}];
         let output=run(&[clip("a",0.0,0.0,500.0,2.0),clip("b",750.0,0.0,2000.0,0.5)],&events,
@@ -295,6 +400,61 @@ mod tests {
         assert_eq!(frames[2].is_clicking,1.0);
         assert!(frames[3].ripple_progress>0.0);
     }
+    #[test]
+    fn click_effect_ages_follow_continuous_recording_time_across_speed_changes() {
+        let events = [0, 50, 90].map(|timestamp_ms| CursorEvent {
+            timestamp_ms, x: 0.3, y: 0.2, is_click: timestamp_ms > 0, is_release: false,
+        });
+        let clips = [clip("a",0.0,0.0,100.5,1.0), clip("b",100.5,100.5,200.0,2.0),
+            clip("cut",300.5,700.0,100.0,1.0)];
+        for effect in ["ripple","circle"] {
+            let frames = run(&clips,&events,serde_json::json!({"click_effect":effect}),400.5);
+            // At output 125 ms, the source clock reads 149.5 ms.
+            let f = &frames[15];
+            let age = if effect=="ripple" {f.ripple_progress*1000.0} else {f.circle_hl_progress*450.0};
+            assert!((age-59.5).abs()<0.001);
+            assert_eq!(f.earlier_clicks.as_deref().unwrap()[0], [99.5,0.3,0.2]);
+            if effect == "circle" {
+                assert_eq!(frames[37].circle_hl_progress, 0.0);
+                assert!(frames[37].earlier_clicks.is_none());
+            } else {
+                let source = 700.0 + 37.0 * 1000.0 / 120.0 - 300.5;
+                assert!((frames[37].ripple_progress as f64 * 1000.0 - (source - 90.0)).abs() < 0.001);
+            }
+        }
+    }
+
+    #[test]
+    fn edited_clicks_include_skipped_presses_and_follow_backward_seeks() {
+        let events = [0,560,850,960,1250,1510,1730].map(|timestamp_ms| CursorEvent {
+            timestamp_ms, x: timestamp_ms as f64 / 3000.0, y: 0.3,
+            is_click: timestamp_ms > 0, is_release: false,
+        });
+        let clips = [clip("one",0.0,0.0,600.0,1.0),clip("two",600.0,1600.0,300.0,1.0),
+            clip("repeat",900.0,1000.0,200.0,1.0),clip("end",1100.0,2500.0,500.0,1.0)];
+        let frames = run(&clips,&events,serde_json::json!({"click_effect":"ripple"}),1600.0);
+        for (index, ages) in [(72,[90.0,350.0,640.0]), (108,[40.0,150.0,440.0])] {
+            assert!((frames[index].ripple_progress * 1000.0 - ages[0]).abs() < 0.001);
+            let earlier = frames[index].earlier_clicks.as_ref().unwrap();
+            assert_eq!([earlier[0][0], earlier[1][0]], [ages[1], ages[2]]);
+        }
+    }
+
+    #[test]
+    fn recorded_motion_after_loop_cutoff_does_not_wake_idle_cursor() {
+        let events: Vec<_> = (0..=5000).step_by(50).map(|timestamp_ms| CursorEvent {
+            timestamp_ms, x: timestamp_ms as f64 / 5000.0, y: 0.5, is_click: false, is_release: false,
+        }).collect();
+        // At 2× speed the closing second starts at source time 3000 ms.
+        let clips = [clip("fast", 0.0, 1000.0, 2000.0, 2.0)];
+        let settings = serde_json::json!({"loop_to_start":true,"loop_duration_ms":1000,
+            "hide_when_idle":true,"idle_timeout":200});
+        let frames = run(&clips, &events, settings, 2000.0);
+        assert_eq!(frames[132].opacity, 1.0);
+        assert!(frames[180].opacity < 0.1);
+        assert!(frames[239].opacity < 0.001);
+    }
+
     #[test]
     fn final_loop_returns_to_first_edited_opening_not_last_clip_opening() {
         let events=[CursorEvent{ is_release: false,timestamp_ms:0,x:0.1,y:0.5,is_click:false},CursorEvent{ is_release: false,timestamp_ms:1000,x:0.8,y:0.5,is_click:false},

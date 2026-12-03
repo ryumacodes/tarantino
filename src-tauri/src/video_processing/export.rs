@@ -4,7 +4,7 @@ use std::io::{BufReader, BufWriter, Read as IoRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use super::audio_export::AudioTrackFiles;
-use super::codec_config::{add_trim_settings, detect_export_acceleration};
+use super::codec_config::detect_export_acceleration;
 use super::export_range::ExportRange;
 use super::gpu_compositor::{GpuCompositor, build_gpu_config_with_webcam};
 use super::types::{
@@ -19,9 +19,9 @@ mod support;
 pub(crate) mod resources;
 use resources::{ExportChild, ExportOutput};
 pub(crate) mod timeline_support;
-use super::timeline_decode::{video_decode_args,video_decode_args_with_crop};
+use super::timeline_decode::{video_sample_filter, video_decode_args,video_decode_args_with_crop};
 use super::source_crop::remap_motion;
-pub(crate) use support::{parse_filtered_cursor_events,get_cursor_spring_config,load_camera_tracks,load_camera_activity};
+pub(crate) use support::{parse_filtered_cursor_events,get_cursor_spring_config,load_camera_tracks,load_camera_activity,camera_activity_for_blocks};
 pub use support::{load_raw_cursor_events, load_camera_events, load_filtered_cursor_events};
 mod camera_samples;
 mod crop_plan;
@@ -51,7 +51,7 @@ pub async fn export_video(
         settings.source_crop = Some(rect);
         crop.apply_window_dimensions(&mut settings);
     }
-    let background_start_ms = settings.trim_start.unwrap_or(0) as f64;
+    let background_start_ms = settings.timeline_start_ms.unwrap_or(settings.trim_start.unwrap_or(0) as f64);
     let audio_timeline = resolve_plan(&settings, input_path, video_info.duration_ms)?;
     let cursor_timeline=timeline_support::cursor_plan(&settings,audio_timeline.as_ref())?;
     let timeline=timeline_support::video_plan(&settings,audio_timeline.as_ref(),video_info.duration_ms);
@@ -63,6 +63,7 @@ pub async fn export_video(
     } else {
         ExportRange::resolve(&settings, video_info.duration_ms)?
     };
+    let output_duration_ms = timeline.as_ref().map_or(range.duration_ms() as f64, |plan| plan.duration_ms);
     settings.trim_start = Some(range.start_ms);
     settings.trim_end = Some(range.end_ms);
     if !matches!(settings.frame_rate.unwrap_or(60), 24 | 30 | 60 | 120) {
@@ -109,7 +110,7 @@ pub async fn export_video(
     let background_audio = if settings.format.as_deref() != Some("gif") {
         settings.background_audio.as_ref().map(|audio| {
             super::background_audio::PreparedBackgroundAudio::new(_temp_dir,Path::new(&audio.path),
-                background_start_ms,range.duration_ms() as f64,
+                background_start_ms,output_duration_ms,
                 if audio.muted.unwrap_or(false) {0.0} else {audio.volume.unwrap_or(1.0)},&control)
         }).transpose()?
     } else { None };
@@ -123,7 +124,6 @@ pub async fn export_video(
 
     let webcam_info = if settings.webcam_enabled == Some(false) { None } else { get_webcam_info(input_path) };
     let target_fps = settings.frame_rate.unwrap_or(60);
-    let output_duration_ms=timeline.as_ref().map_or(range.duration_ms() as f64,|plan|plan.duration_ms);
     let expected_frames=super::export_range::output_frame_count(output_duration_ms,target_fps);
     let acceleration = detect_export_acceleration(&settings);
     control.check()?;
@@ -132,71 +132,56 @@ pub async fn export_video(
     let duration_ms = video_info.duration_ms;
     let is_window_mode = settings.capture_mode.as_deref() == Some("window");
     let mouse_events_path = resolve_mouse_events_path(input_path);
-    let camera_activity=if settings.zoom_blocks.as_ref().is_none_or(|blocks|!blocks.is_empty()) || webcam_info.is_some() {
-        load_camera_activity(&mouse_events_path,input_path,(source_width,source_height),&camera_settings,duration_ms)?
-    } else {super::camera_activity::Tracks::default()};
     let cursor_enabled = settings
         .cursor_settings
         .as_ref()
         .and_then(|c| c.enabled)
         .unwrap_or(true);
 
-    let mut loupe_trajectory = None;
-    let mut source_zoom_blocks = Vec::new();
-    // Load and validate zoom blocks
-    let zoom_blocks_to_use: Option<Vec<ZoomBlock>> = {
-        // An explicit empty list means the user removed every zoom. Only an
-        // absent list may fall back to the recording's generated sidecar.
-        let mut blocks = settings
-            .zoom_blocks
-            .clone()
-            .or_else(|| load_zoom_blocks_from_sidecar(input_path));
-        if let Some(ref mut zb) = blocks {
-            validate_export_zoom_blocks(zb, duration_ms);
-            source_zoom_blocks = zb.clone();
-            loupe_trajectory = loupe_support::prepare(zb, &camera_settings, &camera_activity,
-                (source_width,source_height), duration_ms)?;
-            remap_motion(crop, &mut [], zb);
-        }
-        blocks
-    };
+    // An absent list falls back to the recording's sidecar. An empty list is an edit.
+    let mut source_zoom_blocks = settings.zoom_blocks.clone()
+        .or_else(|| load_zoom_blocks_from_sidecar(input_path)).unwrap_or_default();
+    validate_export_zoom_blocks(&mut source_zoom_blocks, duration_ms);
+    let source = (source_width, source_height);
+    let camera_activity = camera_activity_for_blocks(input_path, source, &camera_settings, duration_ms,
+        source_zoom_blocks.iter())?;
+    let loupe_trajectory = loupe_support::prepare(&source_zoom_blocks, &camera_settings,
+        &camera_activity, source, duration_ms)?;
+    let mut zoom_blocks = source_zoom_blocks.clone();
+    remap_motion(crop, &mut [], &mut zoom_blocks);
 
     let zoom_trajectory: Option<Vec<ZoomFrameState>> =
-        if let Some(ref zoom_blocks) = zoom_blocks_to_use {
-            if !zoom_blocks.is_empty() {
-                let zoom_spring_config = get_zoom_spring_config(&settings);
+        if !zoom_blocks.is_empty() {
+            let zoom_spring_config = get_zoom_spring_config(&settings);
 
-                println!(
-                    "Simulating zoom trajectory with spring physics ({} blocks, {} cursor events)",
-                    zoom_blocks.len(),
-                    camera_activity.grouped.len()
-                );
+            println!(
+                "Simulating zoom trajectory with spring physics ({} blocks, {} cursor events)",
+                zoom_blocks.len(),
+                camera_activity.grouped.len()
+            );
 
-                let trajectory = simulate_zoom_trajectory_in_viewport(
-                    zoom_blocks,
-                    &[],
-                    &zoom_spring_config,
-                    settings
-                        .screen_motion_style
-                        .as_deref()
-                        .is_some_and(|style| matches!(style, "focused" | "smooth")),
-                    settings.animation_speed.as_deref().unwrap_or("mellow"),
-                    CAMERA_SIMULATION_FPS,
-                    if timeline.is_some() {
-                        duration_ms
-                    } else {
-                        range.end_ms
-                    },
-                    is_window_mode,
-                    CameraViewport::from_settings(&settings, (crop.map(|c| c.width).unwrap_or(source_width as f64),
-                        crop.map(|c| c.height).unwrap_or(source_height as f64))),
-                    Some(super::zoom_trajectory::targets::CameraActivity {events:&[],prepared:Some(&camera_activity),smooth:get_cursor_spring_config(&settings).mass>0.0}),
-                );
-                println!("Zoom trajectory: {} frames", trajectory.len());
-                Some(trajectory)
-            } else {
-                None
-            }
+            let trajectory = simulate_zoom_trajectory_in_viewport(
+                &zoom_blocks,
+                &[],
+                &zoom_spring_config,
+                settings
+                    .screen_motion_style
+                    .as_deref()
+                    .is_some_and(|style| matches!(style, "focused" | "smooth")),
+                settings.animation_speed.as_deref().unwrap_or("mellow"),
+                CAMERA_SIMULATION_FPS,
+                if timeline.is_some() {
+                    duration_ms
+                } else {
+                    range.end_ms
+                },
+                is_window_mode,
+                CameraViewport::from_settings(&settings, (crop.map(|c| c.width).unwrap_or(source_width as f64),
+                    crop.map(|c| c.height).unwrap_or(source_height as f64))),
+                Some(super::zoom_trajectory::targets::CameraActivity {events:&[],prepared:Some(&camera_activity),smooth:get_cursor_spring_config(&settings).mass>0.0}),
+            );
+            println!("Zoom trajectory: {} frames", trajectory.len());
+            Some(trajectory)
         } else {
             None
         };
@@ -305,6 +290,7 @@ pub async fn export_video(
     };
     control.check()?;
     let source_view = gpu_config.source_uv;
+    let instant_windows = super::zoom_trajectory::instant::InstantWindows::new(&source_zoom_blocks);
     let mut compositor = GpuCompositor::new(
         gpu_config,
         cursor_shape_ref,
@@ -315,6 +301,7 @@ pub async fn export_video(
     compositor.configure_recorded_cursor(&mouse_events_path, &cursor_config)?;
     let gpu_shortcuts=compositor.configure_shortcuts(shortcuts.as_ref())?;
     compositor.configure_captions(captions)?;
+    compositor.configure_export_detail(settings.detail_models.as_ref())?;
     let masks=settings.mask_overlay.take().map(|m|super::mask_export::Prepared::new(m,expected_frames,[input_width,input_height],source_view)).transpose()?;
     // Spawn webcam decoder if webcam recording exists
     let webcam_frame_size: Option<(u32, u32)>;
@@ -328,22 +315,20 @@ pub async fn export_video(
                     "-select_streams",
                     "v:0",
                     "-show_entries",
-                    "stream=width,height",
+                    super::display_dimensions::PROBE_ENTRIES,
                     "-of",
-                    "csv=p=0",
+                    "json",
                     &webcam_path.to_string_lossy(),
                 ]));
             control.check()?;
             let (wc_w, wc_h) = probe_output
                 .ok()
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-                .and_then(|s| {
-                    let parts: Vec<&str> = s.trim().split(',').collect();
-                    if parts.len() == 2 {
-                        Some((parts[0].parse::<u32>().ok()?, parts[1].parse::<u32>().ok()?))
-                    } else {
-                        None
-                    }
+                .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output.stdout).ok())
+                .and_then(|probe| {
+                    let stream = &probe["streams"][0];
+                    Some(super::display_dimensions::dimensions(stream,
+                        stream["width"].as_u64()?.try_into().ok()?,
+                        stream["height"].as_u64()?.try_into().ok()?))
                 })
                 .unwrap_or((1920, 1080)); // fallback
 
@@ -355,11 +340,12 @@ pub async fn export_video(
 
                 // Spawn FFmpeg to decode webcam to raw RGBA, same fps as main video
                 let mut wc_args = vec!["-y".to_string()];
-                add_trim_settings(&mut wc_args, &settings);
+                let edit = super::presentation::movie_presentation(&webcam_path);
+                let sampling = video_sample_filter(&mut wc_args, settings.trim_start.unwrap_or(0) as f64, 1.0, target_fps, edit.as_ref());
                 wc_args.extend(["-i".to_string(), webcam_path.to_string_lossy().into_owned()]);
                 wc_args.extend([
                     "-vf".to_string(),
-                    format!("setpts=PTS-STARTPTS,fps={},tpad=stop_mode=clone:stop=1,trim=end_frame={},scale={}:{}", target_fps, expected_frames, wc_w, wc_h),
+                    format!("{sampling},tpad=stop_mode=clone:stop=1,trim=end_frame={},scale={}:{}", expected_frames, wc_w, wc_h),
                     "-f".to_string(),
                     "rawvideo".to_string(),
                     "-pix_fmt".to_string(),
@@ -412,8 +398,9 @@ pub async fn export_video(
     // Spawn FFmpeg decoder (raw RGBA output)
     let mut decoder_args = vec!["-y".to_string()];
     acceleration.append_decoder_args(&mut decoder_args);
-    // Seek before decoding; reset timestamps before frame-rate conversion.
-    add_trim_settings(&mut decoder_args, &settings);
+    // Keep preroll so the first output sample can use the preceding source frame.
+    let edit = super::presentation::movie_presentation(input_path);
+    let sampling = video_sample_filter(&mut decoder_args, settings.trim_start.unwrap_or(0) as f64, 1.0, target_fps, edit.as_ref());
     decoder_args.extend([
         "-threads".to_string(),
         "0".to_string(),
@@ -424,7 +411,7 @@ pub async fn export_video(
 
     decoder_args.extend([
         "-vf".to_string(),
-        format!("{}setpts=PTS-STARTPTS,fps={},tpad=stop_mode=clone:stop=1,trim=end_frame={},scale={}:{}", decode_crop.map_or(String::new(),|crop|crop.decode_filter()), target_fps, expected_frames, input_width, input_height),
+        format!("{}{sampling},tpad=stop_mode=clone:stop=1,trim=end_frame={},scale={}:{}", decode_crop.map_or(String::new(),|crop|crop.decode_filter()), expected_frames, input_width, input_height),
         "-f".to_string(),
         "rawvideo".to_string(),
         "-pix_fmt".to_string(),
@@ -432,7 +419,12 @@ pub async fn export_video(
         "-".to_string(),
     ]);
 
-    if let Some(plan) = &timeline {
+    if let Some(mapped) = super::timeline_decode::rate_edited_decode_args(
+        timeline.as_ref(), input_path, range.start_ms as f64, (range.end_ms - range.start_ms) as f64,
+        (input_width, input_height), target_fps, decode_crop,
+    ) {
+        decoder_args = mapped;
+    } else if let Some(plan) = &timeline {
         decoder_args = video_decode_args_with_crop(plan, input_path, input_width, input_height, target_fps,decode_crop);
     }
     println!("  Decoder args: {:?}", decoder_args);
@@ -543,6 +535,7 @@ pub async fn export_video(
         let sampled_zoom = zoom_trajectory.as_ref().filter(|_| !gap)
             .and_then(|frames| super::zoom_trajectory::sample_camera_frame(frames, source_time_ms));
         let zoom_state = sampled_zoom.as_ref().unwrap_or(&default_zoom);
+        compositor.set_camera_blur_suppressed(gap || instant_windows.contains(source_time_ms));
 
         // Get cursor state for this frame
         let cursor_state = cursor_trajectory.as_ref().filter(|_| !gap && !mapped.is_some_and(|(segment, _)| segment.hide_cursor)).and_then(|t| {
@@ -585,6 +578,10 @@ pub async fn export_video(
         compositor.set_loupe_target(lens,(source_width,source_height),settings.source_crop,zoom_state)?;
         compositor.set_caption_frame(frame_idx as u64); compositor.set_source_mask(masks.as_ref().and_then(|m|m.sample(frame_idx as u64)))?;
         if gpu_shortcuts {compositor.set_shortcut_frame(shortcuts.as_ref().unwrap(),frame_idx as u64); }
+        if !gap {
+            compositor.set_export_detail_frame(frame_idx as u64, zoom_state,
+                lens.map_or(0.0, |lens| lens.presence))?;
+        }
         let mut composited =
             compositor.composite_timeline_frame(&frame_buffer, zoom_state, cursor_state, !gap)?;
 
@@ -677,23 +674,7 @@ pub async fn export_video(
     }
     let final_output_path = control.commit(|| output.commit())?;
 
-    if let Some(ref cb) = progress_callback {
-        cb(ProcessingProgress {
-            current_frame: frame_idx as u64,
-            total_frames: frame_idx as u64,
-            percentage: 100.0,
-            estimated_remaining_ms: Some(0),
-        });
-    }
-
-    let elapsed = start_time.elapsed();
-    let fps = frame_idx as f64 / elapsed.as_secs_f64();
-    println!(
-        "=== GPU EXPORT COMPLETE: {} frames in {:.1}s ({:.1} fps) ===",
-        frame_idx,
-        elapsed.as_secs_f64(),
-        fps
-    );
+    support::report_complete(frame_idx as u64, start_time, progress_callback.as_deref());
 
     Ok(final_output_path)
 }

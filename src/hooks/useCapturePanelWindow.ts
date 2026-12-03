@@ -1,18 +1,18 @@
-import { useEffect, type RefObject } from 'react';
+import { useEffect, useRef, type RefObject } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { LogicalSize } from '@tauri-apps/api/dpi';
 
-export function useCaptureSettingsWindow(ref: RefObject<HTMLElement | null>) {
+export function useCapturePanelWindow(ref: RefObject<HTMLElement | null>, open: boolean) {
+  const pending = useRef(Promise.resolve());
   useEffect(() => {
-    const dropdown = ref.current?.closest<HTMLElement>('.capture-bar__dropdown--settings');
-    if (!dropdown) return;
+    const dropdown = ref.current;
+    if (!open || !dropdown) return;
     const content = dropdown.firstElementChild;
     if (!(content instanceof HTMLElement)) return;
     const win = getCurrentWindow();
     let disposed = false;
     let observer: ResizeObserver | undefined;
     let original: LogicalSize | undefined;
-    let pending = Promise.resolve();
     let lastHeight = 0;
     const resize = () => {
       if (disposed || !original) return;
@@ -26,9 +26,9 @@ export function useCaptureSettingsWindow(ref: RefObject<HTMLElement | null>) {
       if (height === lastHeight) return;
       lastHeight = height;
       const size = new LogicalSize(original.width, Math.max(original.height, height));
-      pending = pending.then(() => win.setSize(size)).catch(console.error);
+      pending.current = pending.current.then(() => win.setSize(size)).catch(console.error);
     };
-    void Promise.all([win.innerSize(), win.scaleFactor()]).then(([size, scale]) => {
+    void pending.current.then(() => Promise.all([win.innerSize(), win.scaleFactor()])).then(([size, scale]) => {
       if (disposed) return;
       original = size.toLogical(scale);
       observer = new ResizeObserver(resize);
@@ -39,7 +39,7 @@ export function useCaptureSettingsWindow(ref: RefObject<HTMLElement | null>) {
       disposed = true;
       observer?.disconnect();
       const size = original;
-      if (size) void pending.then(() => win.setSize(size)).catch(console.error);
+      if (size) pending.current = pending.current.then(() => win.setSize(size)).catch(console.error);
     };
-  }, [ref]);
+  }, [ref, open]);
 }

@@ -18,11 +18,11 @@ export function useLinuxCaptureWindow(ref: RefObject<HTMLDivElement | null>) {
       if (disposed) return;
       if (running) { dirty = true; return; }
       // The settings panel temporarily owns the expanded window geometry.
-      if (root.querySelector('.capture-bar__dropdown--settings')) return;
+      if (root.querySelector('.capture-bar__panel')) return;
       running = true;
       try {
         const native = await win.innerSize();
-        if (disposed || root.querySelector('.capture-bar__dropdown--settings')) return;
+        if (disposed || root.querySelector('.capture-bar__panel')) return;
         const viewportWidth = window.innerWidth;
         const viewportHeight = window.innerHeight;
         if (!viewportWidth || !viewportHeight) return;

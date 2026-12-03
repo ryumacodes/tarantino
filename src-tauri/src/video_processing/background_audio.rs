@@ -22,7 +22,8 @@ impl PreparedBackgroundAudio {
         std::fs::create_dir_all(&directory)?;
         let prepared=Self {path:directory.join("soundtrack.wav"),directory};
         let start=(start_ms*48.0).round() as u64;
-        let samples=(duration_ms*48.0).ceil() as u64;
+        // Match the nearest 48 kHz sample boundary used by the linked audio tracks.
+        let samples=(duration_ms*48.0).round() as u64;
         let end=start.checked_add(samples).ok_or_else(||anyhow::anyhow!("Background audio range is too large"))?;
         // Trim after looping, preserving music phase when exporting a selection.
         // This clock is independent of recording cuts and clip playback rates.
@@ -78,6 +79,12 @@ mod tests {
             }
             let output=prepared.path.clone();drop(prepared);assert!(!output.exists());
         }
+        let fractional = PreparedBackgroundAudio::new(&root, &source, 750.0, 250.2578125, 1.0, &ExportControl::default()).unwrap();
+        let decoded = Command::new(crate::ffmpeg::binary("ffmpeg")).args(["-v","error","-i"]).arg(&fractional.path)
+            .args(["-f","f32le","-ac","2","pipe:1"]).output().unwrap();
+        assert!(decoded.status.success());
+        assert_eq!(decoded.stdout.len(), 12012 * 2 * 4);
+        drop(fractional);
         let bad=root.join("invalid.wav");std::fs::write(&bad,b"invalid").unwrap();
         assert!(PreparedBackgroundAudio::new(&root,&bad,0.0,1000.0,1.0,&ExportControl::default()).is_err());
         assert_eq!(std::fs::read_dir(&root).unwrap().count(),2);

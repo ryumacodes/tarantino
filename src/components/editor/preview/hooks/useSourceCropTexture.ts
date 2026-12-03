@@ -5,7 +5,9 @@ import type { Texture } from 'three';
 import { useEditorStore } from '../../../../stores/editor';
 import { normalizedCrop, resolveSourceCrop } from '../../../../utils/sourceCrop';
 
-export function useSourceCropTexture(texture: Texture | null, viewRef?: MutableRefObject<SourceCrop>) {
+import type { PreparedPictureRef } from '../playback/usePreparedPicture';
+
+export function useSourceCropTexture(fallback: Texture | null, viewRef?: MutableRefObject<SourceCrop>, prepared?: PreparedPictureRef) {
   const sourceCrop = useEditorStore(state => state.visualSettings.sourceCrop);
   const width = useEditorStore(state => state.videoWidth);
   const height = useEditorStore(state => state.videoHeight);
@@ -13,6 +15,7 @@ export function useSourceCropTexture(texture: Texture | null, viewRef?: MutableR
     ? normalizedCrop(resolveSourceCrop(sourceCrop,width,height)) : undefined,
   [sourceCrop,width,height]);
   useFrame(() => {
+    const texture = prepared?.current?.texture ?? fallback;
     if (!texture) return;
     const crop=rect ?? {x:0,y:0,width:1,height:1};
     const view=viewRef?.current ?? {x:0,y:0,width:1,height:1};

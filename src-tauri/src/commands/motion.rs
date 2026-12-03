@@ -5,7 +5,13 @@ use crate::video_processing::{ExportSettings, export, zoom_trajectory};
 pub async fn compute_zoom_trajectory(
     input_path: String,
     duration_ms: u64,
-    mut settings: ExportSettings,
+    settings: ExportSettings,
+) -> Result<Vec<[f64; 7]>, String> {
+    camera_samples(input_path, duration_ms, duration_ms, settings).await
+}
+
+async fn camera_samples(
+    input_path: String, duration_ms: u64, sample_duration_ms: u64, mut settings: ExportSettings,
 ) -> Result<Vec<[f64; 7]>, String> {
     if duration_ms == 0
         || settings
@@ -27,13 +33,12 @@ pub async fn compute_zoom_trajectory(
     }
     tauri::async_runtime::spawn_blocking(move || {
         let path = std::path::Path::new(&input_path);
-        let mouse_path = export::resolve_mouse_events_path(path);
-        let activity=export::load_camera_activity(&mouse_path,path,
-            (settings.source_width.unwrap_or(1920),settings.source_height.unwrap_or(1080)),
-            &settings,duration_ms).map_err(|e|e.to_string())?;
+        let source = (settings.source_width.unwrap_or(1920), settings.source_height.unwrap_or(1080));
+        let mut blocks = settings.zoom_blocks.take().unwrap_or_default();
+        let activity = export::camera_activity_for_blocks(path, source, &settings, duration_ms,
+            blocks.iter().filter(|block| block.loupe.is_none())).map_err(|error| error.to_string())?;
         let crop = settings.source_crop.map(|rect| rect.geometry(settings.source_width.unwrap_or(1920),
             settings.source_height.unwrap_or(1080))).transpose().map_err(|error| error.to_string())?;
-        let mut blocks = settings.zoom_blocks.clone().unwrap_or_default();
         crate::video_processing::source_crop::remap_motion(crop, &mut [], &mut blocks);
         let source = crop.map(|c| (c.width,c.height)).unwrap_or((settings.source_width.unwrap_or(1920) as f64,settings.source_height.unwrap_or(1080) as f64));
         if let Some(crop) = crop {
@@ -50,7 +55,7 @@ pub async fn compute_zoom_trajectory(
                 .is_some_and(|s| matches!(s, "focused" | "smooth")),
             settings.animation_speed.as_deref().unwrap_or("mellow"),
             zoom_trajectory::CAMERA_SIMULATION_FPS,
-            duration_ms,
+            sample_duration_ms,
             settings.capture_mode.as_deref() == Some("window"),
             viewport,
             Some(zoom_trajectory::targets::CameraActivity {events:&[],prepared:Some(&activity),smooth:export::get_cursor_spring_config(&settings).mass>0.0}),
@@ -64,9 +69,49 @@ pub async fn compute_zoom_trajectory(
     .map_err(|error| error.to_string())?
 }
 
+#[tauri::command]
+pub async fn read_zoom_preview(
+    input_path: String,
+    duration_ms: u64,
+    settings: ExportSettings,
+) -> Result<tauri::ipc::Response, String> {
+    let screen_moves = settings.zoom_blocks.as_deref().unwrap_or_default().iter()
+        .any(|block| !block.is_disabled && block.loupe.is_none());
+    // Sampling clamps to the final pose, so one frame covers a static camera.
+    let sample_duration = if screen_moves { duration_ms } else { duration_ms.min(1) };
+    let frames = camera_samples(input_path, duration_ms, sample_duration, settings).await?;
+    Ok(tauri::ipc::Response::new(bytemuck::cast_slice(&frames).to_vec()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn static_preview_holds_the_exact_layout_pose_for_the_entire_recording() {
+        use tauri::ipc::{IpcResponse, InvokeResponseBody};
+        let input = "static-camera-preview.mp4";
+        for mode in ["display", "window"] {
+            let mut settings: ExportSettings = serde_json::from_value(serde_json::json!({
+                "source_width":1279,"source_height":721,"capture_mode":mode,
+                "resolution":{"width":608,"height":1080},"screen_motion_style":"focused",
+                "zoom_blocks":[
+                    {"start_time_ms":100,"end_time_ms":900,"zoom_level":2,"center_x":0.7,"center_y":0.3,
+                     "loupe":{"radius":0.2,"glass":false,"bevel":0,"chromatic_aberration":0,"shadow_alpha":0}},
+                    {"start_time_ms":600,"end_time_ms":1300,"zoom_level":3,"center_x":0.4,"center_y":0.4,"is_disabled":true}
+                ]
+            })).unwrap();
+            for disabled in [false, true] {
+                settings.zoom_blocks.as_mut().unwrap()[0].is_disabled = disabled;
+                let full = compute_zoom_trajectory(input.into(), 2000, settings.clone()).await.unwrap();
+                let response = read_zoom_preview(input.into(), 2000, settings.clone()).await.unwrap();
+                let InvokeResponseBody::Raw(bytes) = response.body().unwrap() else { panic!("expected camera samples") };
+                assert_eq!(full.len(), 240);
+                assert_eq!(bytes.len(), 7 * size_of::<f64>());
+                assert!(full.iter().all(|frame| bytemuck::bytes_of(frame) == bytes));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn preview_trim_excludes_future_release_from_camera_target() {

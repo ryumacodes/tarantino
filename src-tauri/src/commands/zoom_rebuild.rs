@@ -3,22 +3,22 @@ use crate::{auto_zoom::{ZoomAnalysis,ZoomProcessor},event_capture::{CaptureSessi
 use serde_json::Value;
 
 #[tauri::command]
-pub async fn regenerate_auto_zoom_data(video_path:String)->Result<ZoomAnalysis,String> {
-    let info=crate::video_processing::VideoProcessor::new().map_err(|e|e.to_string())?
-        .get_video_info(&video_path).await.map_err(|e|e.to_string())?;
+pub async fn regenerate_auto_zoom_data(video_path:String, click_ranges_only:Option<bool>)->Result<ZoomAnalysis,String> {
+    let (info,duration)=crate::video_processing::VideoProcessor::new().map_err(|e|e.to_string())?
+        .get_video_info_with_control(video_path.as_ref(), None).await.map_err(|e|e.to_string())?;
     let path=crate::recording::artifacts::RecordingArtifacts::new(&video_path).mouse();
     tauri::async_runtime::spawn_blocking(move || {
         let data=std::fs::read_to_string(path).map_err(|e|format!("Cannot read recorded input: {e}"))?;
-        analyze(&data,info.duration_ms,(info.width,info.height))
+        analyze_input(&data,duration,(info.width,info.height),click_ranges_only.unwrap_or(false))
     }).await.map_err(|e|e.to_string())?
 }
 
-fn analyze(data:&str,duration:u64,source:(u32,u32))->Result<ZoomAnalysis,String> {
+fn analyze_input(data:&str,duration:f64,source:(u32,u32),click_ranges_only:bool)->Result<ZoomAnalysis,String> {
     let value:Value=serde_json::from_str(data).map_err(|e|format!("Invalid recorded input: {e}"))?;
     let events=value.get("mouse_events").unwrap_or(&value).as_array().ok_or("Missing recorded pointer events")?;
     let mut session=CaptureSession::new();
     session.start_time=0;
-    session.end_time=Some(duration);
+    session.end_time=Some(duration as u64);
     let dimension=|key:&str,fallback:u32| -> Result<u32,String> {
         let raw=match value.get(key) {Some(v)=>v.as_u64().ok_or_else(||format!("Invalid {key}"))?,None=>fallback as u64};
         u32::try_from(raw).ok().filter(|v|*v>0).ok_or_else(||format!("Invalid {key}"))
@@ -39,18 +39,66 @@ fn analyze(data:&str,duration:u64,source:(u32,u32))->Result<ZoomAnalysis,String>
         session.mouse_events.push(EnhancedMouseEvent{base,window_id:None,app_name:None,is_double_click:false,cluster_id:None});
     }
     session.mouse_events.sort_by_key(|e|e.base.timestamp);
+    let processor = ZoomProcessor::with_default_config();
+    if click_ranges_only {
+        return Ok(processor.default_click_ranges(&session, duration));
+    }
     let mut keys:Vec<KeyEvent>=serde_json::from_value(value.get("key_events").cloned().unwrap_or_else(||serde_json::json!([])))
         .map_err(|e|format!("Invalid keyboard events: {e}"))?;
     keys.sort_by_key(|e|e.timestamp);
     let focus: Vec<crate::input::focus_samples::FocusSample> = serde_json::from_value(value.get("focus_samples").cloned().unwrap_or_else(||serde_json::json!([])))
         .map_err(|e|format!("Invalid focus samples: {e}"))?;
-    ZoomProcessor::with_default_config().analyze_session_with_focus(&session,&keys,&focus).map_err(|e|e.to_string())
+    processor.analyze_session_with_focus(&session,&keys,&focus).map_err(|e|e.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    fn analyze(data:&str,duration:u64,source:(u32,u32))->Result<ZoomAnalysis,String> {
+        analyze_input(data,duration as f64,source,false)
+    }
+    #[test]
+    fn restore_checks_the_last_click_before_rounding_the_duration() {
+        let input = json!([{"timestamp":53949,"x":300,"y":200,
+            "event_type":{"ButtonPress":{"button":"Left"}}}]).to_string();
+        for (duration, expected) in [(54949.0, None), (54949.917, Some((53649, 54149)))] {
+            let result = analyze_input(&input, duration, (1000, 500), true).unwrap();
+            let ranges: Vec<_> = result.zoom_blocks.iter().map(|b| (b.start_time, b.end_time)).collect();
+            assert_eq!(ranges, expected.into_iter().collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn default_ranges_follow_button_edges_without_typing_or_drag_extensions() {
+        let input = json!({"display_width":1000,"display_height":500,"mouse_events":[
+            {"timestamp":1000,"x":10,"y":10,"event_type":{"ButtonPress":{"button":"Left"}}},
+            {"timestamp":3000,"x":600,"y":10,"event_type":"Move"},
+            {"timestamp":8000,"x":600,"y":10,"event_type":{"ButtonRelease":{"button":"Left"}}}
+        ],"key_events":[{"timestamp":4500,"is_typing":true,"is_modifier":false,"caret_x":400,"caret_y":20}]});
+        let result = analyze_input(&input.to_string(),15000.0,(1000,500),true).unwrap();
+        let ranges: Vec<_> = result.zoom_blocks.iter().map(|b|(b.start_time,b.end_time)).collect();
+        assert_eq!(ranges,[(700,3500),(7700,10500)]);
+    }
+
+    #[test]
+    fn restoring_uses_outside_window_button_edges_to_join_ranges() {
+        let input = json!({
+            "display_width": 1000, "display_height": 500,
+            "recording_area": {"x": 100, "y": 50, "width": 800, "height": 400},
+            "mouse_events": [
+                {"timestamp": 1000, "x": 200, "y": 100, "event_type": {"ButtonPress": {"button":"Right"}}},
+                {"timestamp": 5900, "x": 200, "y": 0, "event_type": {"ButtonRelease": {"button":"Right"}}},
+                {"timestamp": 10600, "x": 200, "y": 100, "event_type": {"ButtonPress": {"button":"Right"}}}
+            ]
+        }).to_string();
+        let restored = analyze_input(&input, 15000.0, (1000, 500), true).unwrap();
+        let ranges: Vec<_> = restored.zoom_blocks.iter().map(|b| (b.start_time,b.end_time)).collect();
+        assert_eq!(ranges, [(700,13100)]);
+        let rebuilt = analyze(&input, 15000, (1000, 500)).unwrap();
+        assert_eq!(rebuilt.zoom_blocks.len(), 2);
+    }
+
     #[test]
     fn saved_drag_reanalysis_uses_capture_geometry_and_final_duration() {
         let input=json!({"display_width":1000,"display_height":500,"scale_factor":2,
@@ -62,10 +110,30 @@ mod tests {
             ]});
         let analysis=analyze(&input.to_string(),12000,(2000,1000)).unwrap();
         assert_eq!(analysis.zoom_blocks.len(),1);
-        assert_eq!(analysis.zoom_blocks[0].end_time,11000);
+        assert_eq!(analysis.zoom_blocks[0].end_time,10500);
         assert_eq!(analysis.zoom_blocks[0].click_x,0.1);
         assert_eq!(analysis.zoom_blocks[0].click_y,0.1);
     }
+    #[test]
+    fn discarded_typing_range_does_not_cut_short_the_preceding_zoom() {
+        let input = json!({
+            "display_width": 1000, "display_height": 500,
+            "mouse_events": [
+                {"timestamp": 1000, "x": 100, "y": 100, "event_type": {"ButtonPress": {"button": "Left"}}},
+                {"timestamp": 8000, "x": 500, "y": 250, "event_type": {"ButtonPress": {"button": "Left"}}}
+            ],
+            "key_events": [
+                {"timestamp": 3000, "is_typing": true, "is_modifier": false, "caret_x": 300, "caret_y": 250},
+                {"timestamp": 8100, "is_typing": true, "is_modifier": false, "caret_x": 500, "caret_y": 250}
+            ]
+        });
+        let analysis = analyze(&input.to_string(), 12000, (1000, 500)).unwrap();
+        let ranges: Vec<_> = analysis.zoom_blocks.iter()
+            .map(|b| (b.kind.as_str(), b.start_time, b.end_time)).collect();
+        assert_eq!(ranges, [("click", 700, 2500), ("typing", 2500, 7700),
+            ("click", 7700, 10500)]);
+    }
+
     #[test]
     fn typing_only_sidecar_can_generate_zoom_and_bad_input_is_reported() {
         let input=json!({"display_width":1000,"display_height":500,"mouse_events":[],
@@ -113,6 +181,9 @@ mod tests {
             let input = &case["input"];
             let duration = case["duration"].as_u64().unwrap();
             let result = analyze(&input.to_string(),duration,(1000,500)).unwrap();
+            println!("Rebuilt zooms {}", serde_json::json!({
+                "recording": case["name"], "blocks": result.zoom_blocks
+            }));
             let actual: Vec<_> = result.zoom_blocks.iter()
                 .map(|block|[block.start_time,block.end_time]).collect();
             assert_eq!(serde_json::to_value(actual).unwrap(),case["expected"],"case {}",case["name"]);

@@ -12,7 +12,7 @@ fn write_temporal_window_preview_fixtures() {
         let mut config=build_gpu_config_with_webcam(&settings,&None,Some(width),Some(height));
         config.window_mode=window;config.background_color=[0.0;4];config.shadow_enabled=shadow;
         config.motion_blur_enabled=true;config.motion_blur_pan_intensity=1.0;config.motion_blur_zoom_intensity=1.0;
-        let (iw,ih)=(config.input_width,config.input_height);
+        let [iw,ih]=config.source_size;
         let (sw,sh)=(iw*source_scale,ih*source_scale);
         config.source_size=[sw,sh];
         let source:Vec<u8>=(0..sh).flat_map(|y|(0..sw).flat_map(move |x|[((x*13+y*7)%256) as u8,if (x+y)%2==0 {255} else {0},80,opacity])).collect();
@@ -26,8 +26,9 @@ fn write_temporal_window_preview_fixtures() {
         let before=ZoomFrameState { rect: None,scale:if zoom {1.1} else {1.5},center_x:0.3,center_y:0.5};
         let now=ZoomFrameState { rect: None,scale:if slow {before.scale+0.002} else {1.5},center_x:if slow {0.301} else {0.7},center_y:0.5};
         let (start,end)=motion::shutter_rect(&now,Some(&before),&config);
-        let base=[(config.content_offset_x+config.input_offset_x) as f32+iw as f32*0.5,
-            (config.content_offset_y+config.input_offset_y) as f32+ih as f32*0.5];
+        let base=[(config.content_offset_x+config.input_offset_x) as f32+config.input_width as f32*0.5,
+            (config.content_offset_y+config.input_offset_y) as f32+config.input_height as f32*0.5];
+        let size=[config.input_width,config.input_height];
         let radius=config.corner_radius;
         let mut compositor=GpuCompositor::new(config,None,1.0,[1.0;3],None).unwrap();
         compositor.queue.write_texture(wgpu::TexelCopyTextureInfo {texture:&compositor.shadow_texture,mip_level:0,origin:wgpu::Origin3d::ZERO,aspect:wgpu::TextureAspect::All},
@@ -39,7 +40,7 @@ fn write_temporal_window_preview_fixtures() {
         compositor.composite_frame(&source,&before,None).unwrap();
         compositor.composite_frame(&source,&now,None).unwrap();
         let expected=super::layer_tests::read_texture(&compositor,&compositor.loupe_layers.foreground);
-        fixtures.push(serde_json::json!({"width":width,"height":height,"inputSize":[iw,ih],"sourceSize":[sw,sh],"baseCenter":base,
+        fixtures.push(serde_json::json!({"width":width,"height":height,"inputSize":size,"maskSize":[iw,ih],"sourceSize":[sw,sh],"baseCenter":base,
             "mask":if masked {Some(mask.into_raw())} else {None},"fixedDisplay":!window,"before":start,"now":end,"cornerRadius":radius,"shadowEnabled":shadow,"source":source,"shadow":shadow_pixels,"expected":expected}));
     }}}}}}}}
     let path=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("oss-research/temporal-window-native.json");
@@ -58,7 +59,7 @@ fn write_shadow_preview_fixtures() {
         })).unwrap();
         let config=build_gpu_config_with_webcam(&settings,&None,Some(width),Some(height));
         fixtures.push(serde_json::json!({"width":config.output_width,"height":config.output_height,
-            "rect":{"x":(config.content_offset_x+config.input_offset_x) as i32-7,"y":(config.content_offset_y+config.input_offset_y) as i32+11,
+            "rect":{"x":(config.content_offset_x+config.input_offset_x)-7.0,"y":(config.content_offset_y+config.input_offset_y)+11.0,
                 "width":config.input_width,"height":config.input_height},
             "radius":config.corner_radius,"blur":blur,"intensity":intensity,
             "expected":GpuCompositor::shadow_pixels(&config)}));
@@ -76,10 +77,10 @@ fn shadow_silhouette_excludes_unused_layout_area() {
     })).unwrap();
     let mut config=build_gpu_config_with_webcam(&settings,&None,Some(96),Some(64));
     // A small recording within a desktop layout must not cast a desktop-size shadow.
-    config.input_width=20;config.input_height=12;config.input_offset_x=19;config.input_offset_y=14;
+    config.input_width=20.0;config.input_height=12.0;config.input_offset_x=19.0;config.input_offset_y=14.0;
     let pixels=GpuCompositor::shadow_pixels(&config);
-    let left=config.content_offset_x as i32+19-7;
-    let top=config.content_offset_y as i32+14+11;
+    let left=config.content_offset_x.ceil() as i32+19-7;
+    let top=config.content_offset_y.ceil() as i32+14+11;
     for y in 0..64 {for x in 0..96 {
         let expected=if x>=left && x<left+20 && y>=top && y<top+12 {102} else {0};
         assert_eq!(pixels[((y*96+x)*4+3) as usize],expected,"pixel {x},{y}");

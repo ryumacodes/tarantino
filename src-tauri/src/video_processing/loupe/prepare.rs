@@ -100,7 +100,7 @@ fn trajectories_in_viewport(
         .collect();
     let prepared: Vec<_> = blocks
         .iter()
-        .map(|block| targets::prepare_in_viewport(block, &events, viewport,activity))
+        .map(|block| if block.loupe.is_some() { targets::prepare_in_viewport(block, &events, viewport,activity) } else { Vec::new() })
         .collect();
     // Editor lead-in is a global setting transported on each block.
     let lead_in = blocks

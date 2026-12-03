@@ -100,6 +100,10 @@
   text-align: left;
 }
 
+.command-list button.destructive {
+  color: var(--dracula-red);
+}
+
 .command-list button:hover {
   background: var(--editor-bg-tertiary);
 }
@@ -156,9 +160,12 @@
   font-weight: 650;
 }
 
+.speaker-notes-panel .speaker-prompter { height: calc(100% - 38px); }
+
 .speaker-notes-panel textarea {
   width: 100%;
-  height: calc(100% - 38px);
+  flex: 1;
+  min-height: 0;
   padding: 12px;
   resize: none;
   color: var(--editor-text-primary);
@@ -187,3 +194,16 @@
   border-radius: 6px;
   font-size: 12px;
 }
+
+.speaker-prompter { display: flex; flex-direction: column; }
+.speaker-prompter__controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 12px;
+  font-size: 12px;
+}
+.speaker-prompter__controls label { display: inline-flex; align-items: center; gap: 4px; }
+.speaker-prompter__controls input { width: 64px; }
+.speaker-prompter__controls button { min-width: 40px; cursor: pointer; }

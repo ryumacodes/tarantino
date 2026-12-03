@@ -1,7 +1,7 @@
 import { beforeEach, expect, it } from 'vitest';
 import { shallow } from 'zustand/shallow';
 import { useEditorStore } from '../../../../stores/editor/store';
-import { selectVideoInputs, selectVideoMaterialInputs } from './videoInputs';
+import { selectVideoInputs, selectVideoMaterialInputs, videoGapAt } from './videoInputs';
 
 const initial = useEditorStore.getState();
 beforeEach(() => useEditorStore.setState(initial, true));
@@ -53,9 +53,24 @@ it('keeps video material inputs stable during playback but detects gaps and audi
     expect(shallow(selected, selectVideoMaterialInputs(useEditorStore.getState()))).toBe(true);
   }
   useEditorStore.getState().setCurrentTime(1500);
-  expect(selectVideoMaterialInputs(useEditorStore.getState()).gap).toBe(true);
+  expect(videoGapAt(useEditorStore.getState(),1500,0)).toBe(true);
   useEditorStore.getState().setCurrentTime(500);
   expect(shallow(selected, selectVideoMaterialInputs(useEditorStore.getState()))).toBe(true);
   useEditorStore.setState({ audioSettings: { ...initial.audioSettings, systemGain: 0.5 } });
   expect(shallow(selected, selectVideoMaterialInputs(useEditorStore.getState()))).toBe(false);
+});
+
+it('uses the edited source clock to show a leading empty interval', () => {
+  const clip = { id: 'cut', name: 'Cut', type: 'video' as const, trackId: 'v',
+    startTime: 0, duration: 300, sourceIn: 100, sourceOut: 700, playbackRate: 2, enabled: true, locked: false };
+  const track = { id: 'v', name: 'Video', type: 'video' as const, clips: [clip], height: 60,
+    visible: true, muted: false, solo: false, locked: false, order: 0 };
+  useEditorStore.setState({ duration: 1000, clips: [clip], tracks: [track] });
+  for (const time of [0, 74.999, 75, 75.001, 25]) {
+    useEditorStore.setState({ currentTime: time });
+    expect(videoGapAt(useEditorStore.getState(),time,250)).toBe(time < 75);
+  }
+  const other = {...clip,sourceFilePath:'other.mp4'};
+  useEditorStore.setState({videoFilePath:'primary.mp4',clips:[other],tracks:[{...track,clips:[other]}]});
+  expect(videoGapAt(useEditorStore.getState(),0,250)).toBe(false);
 });

@@ -1,6 +1,6 @@
 //! Preparation of linked recording tracks for edited exports.
 use super::super::{
-    audio_export::AudioTrackFiles, timeline::EditTimeline, timeline_decode::audio_decode_args_for_channel,
+    audio_export::AudioTrackFiles, timeline::EditTimeline, timeline_decode::audio_filter_args,
     types::ExportSettings,
 };
 use anyhow::{Result, bail};
@@ -15,6 +15,9 @@ pub fn resolve_plan(
     source_duration: u64,
 ) -> Result<Option<EditTimeline>> {
     let Some(clips) = settings.timeline_clips.as_ref() else {
+        if settings.timeline_start_ms.is_some() || settings.timeline_end_ms.is_some() {
+            bail!("Fractional timeline bounds require timeline clips");
+        }
         return Ok(None);
     };
     // Sidecars currently belong to the primary recording. Reject unrelated media
@@ -35,12 +38,20 @@ pub fn resolve_plan(
         .iter()
         .map(|c| c.start_time + c.duration)
         .fold(0.0, f64::max);
-    let end = settings.trim_end.map(|n| n as f64).unwrap_or(extent);
-    let start = settings.trim_start.unwrap_or(0) as f64;
+    let end = match settings.timeline_end_ms {
+        Some(end) if end.is_finite() && end >= 0.0 && settings.trim_end == Some(end.ceil() as u64) => end,
+        Some(_) => bail!("Invalid fractional timeline end"),
+        None => settings.trim_end.map(|n| n as f64).unwrap_or(extent),
+    };
+    let start = match settings.timeline_start_ms {
+        Some(start) if start.is_finite() && start >= 0.0 && settings.trim_start == Some(start.floor() as u64) => start,
+        Some(_) => bail!("Invalid fractional timeline start"),
+        None => settings.trim_start.unwrap_or(0) as f64,
+    };
     let plan = EditTimeline::build(clips, start, end)?;
     // Preserve the accelerated contiguous path when edits do not change media
     // timing or mute state. Avoid unnecessary PCM staging for ordinary exports.
-    if (settings.trim_end.is_some() || end == source_duration as f64)
+    if start.fract() == 0.0 && end.fract() == 0.0 && (settings.trim_end.is_some() || end == source_duration as f64)
         && end <= source_duration as f64
         && plan.segments.iter().all(|s| {
             !s.muted
@@ -56,24 +67,38 @@ pub fn resolve_plan(
     Ok(Some(plan))
 }
 
+/// Keep audio edits out of continuous cursor simulation and video decoding.
+fn visual_segments(mut plan: EditTimeline) -> EditTimeline {
+    plan.segments.dedup_by(|next, previous| {
+        if next.rate == previous.rate && next.continues_cursor_from(previous) {
+            previous.output_end_ms = next.output_end_ms;
+            previous.source_end_ms = next.source_end_ms;
+            true
+        } else {
+            false
+        }
+    });
+    plan
+}
+
 /// Audio-only changes retain their own preparation plan while the video decoder
 /// can keep its contiguous source range and hardware path.
 pub(crate) fn video_plan(settings: &ExportSettings, plan: Option<&EditTimeline>, source_duration: u64) -> Option<EditTimeline> {
     let plan = plan?;
     let start = settings.trim_start.unwrap_or(0) as f64;
     let end = start + plan.duration_ms;
-    let contiguous = (settings.trim_end.is_some() || end == source_duration as f64)
+    let contiguous = settings.timeline_start_ms.is_none() && end.fract() == 0.0 && (settings.trim_end.is_some() || end == source_duration as f64)
         && end <= source_duration as f64
         && plan.segments.iter().all(|segment| !segment.hide_cursor && segment.rate == 1.0
             && segment.source_start_ms.is_some_and(|source|
                 (source - segment.output_start_ms - start).abs() < 1e-7));
-    if contiguous { None } else { Some(plan.clone()) }
+    if contiguous { None } else { Some(visual_segments(plan.clone())) }
 }
 
 /// Cursor closing behavior uses edited bounds even when media can stream
 /// contiguously. Call after resolve_plan has validated the source clips.
 pub(crate) fn cursor_plan(settings:&ExportSettings,media:Option<&EditTimeline>)->Result<Option<EditTimeline>> {
-    if let Some(plan)=media {return Ok(Some(plan.clone()));}
+    if let Some(plan)=media {return Ok(Some(visual_segments(plan.clone())));}
     let closing=settings.cursor_settings.as_ref().is_some_and(|cursor|
         cursor.loop_to_start.unwrap_or(false) || cursor.stop_at_end.unwrap_or(false));
     let overrides=settings.timeline_clips.as_ref().is_some_and(|clips|
@@ -82,7 +107,7 @@ pub(crate) fn cursor_plan(settings:&ExportSettings,media:Option<&EditTimeline>)-
     let Some(clips)=settings.timeline_clips.as_ref() else {return Ok(None);};
     let end=settings.trim_end.map(|time|time as f64).unwrap_or_else(||clips.iter()
         .map(|clip|clip.start_time+clip.duration).fold(0.0,f64::max));
-    EditTimeline::build(clips,settings.trim_start.unwrap_or(0) as f64,end).map(Some)
+    EditTimeline::build(clips,settings.trim_start.unwrap_or(0) as f64,end).map(visual_segments).map(Some)
 }
 
 /// Owns temporary, uncompressed edited audio until the encoder has finished.
@@ -115,9 +140,7 @@ impl PreparedAudio {
         ] {
             let Some(source) = source else { continue };
             let output = prepared.directory.join(format!("{name}.wav"));
-            let mut args = audio_decode_args_for_channel(plan, source, name == "mic");
-            // Replace the raw mono test/stream output with a stereo PCM file.
-            args.truncate(args.len() - 7);
+            let mut args = audio_filter_args(plan, name == "mic", |_| Some(source.clone()), None);
             args.extend([
                 "-c:a".into(),
                 "pcm_f32le".into(),
@@ -155,6 +178,22 @@ impl Drop for PreparedAudio {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fractional_end_retains_authored_gaps_and_excludes_the_rounded_tail() {
+        for clip_end in [2900.0, 2941.5] {
+            let settings: ExportSettings = serde_json::from_value(serde_json::json!({
+                "trim_end": 2942, "timeline_end_ms": 2941.5,
+                "timeline_clips": [{"id":"a","startTime":0,"sourceIn":0,"sourceOut":clip_end,
+                    "duration":clip_end,"playbackRate":1,"trackOrder":0,"muted":false}]
+            })).unwrap();
+            let plan = resolve_plan(&settings, Path::new("recording.mp4"), 4000).unwrap();
+            let video = video_plan(&settings, plan.as_ref(), 4000).unwrap();
+            assert_eq!(video.duration_ms, 2941.5);
+            assert_eq!(video.source_at(2941.0).is_some(), clip_end == 2941.5);
+            assert_eq!(super::super::super::export_range::output_frame_count(video.duration_ms, 120), 353);
+        }
+    }
+
     #[test]
     fn audio_only_edits_retain_contiguous_video_but_not_audio_trimming() {
         let mut value=serde_json::json!({"trim_start":250,"trim_end":1750,"timeline_clips":[

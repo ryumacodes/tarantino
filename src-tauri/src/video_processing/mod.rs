@@ -24,6 +24,12 @@ mod shortcut_stage;
 pub mod export_control;
 pub mod export_range;
 pub mod gpu_compositor;
+#[cfg(target_os = "macos")]
+pub(crate) mod native_frame;
+pub(crate) mod presentation;
+#[cfg(target_os = "macos")]
+pub(crate) mod preview_movie;
+pub(crate) mod display_dimensions;
 pub mod processor;
 pub mod thumbnails;
 pub mod types;

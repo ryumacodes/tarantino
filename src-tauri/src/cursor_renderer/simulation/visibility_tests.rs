@@ -9,6 +9,26 @@ fn frames(events: &[CursorEvent], idle: bool, fps: f64) -> Vec<CursorFrameState>
 }
 
 #[test]
+fn loop_visibility_excludes_late_pointer_events() {
+    let events: Vec<_> = (0..3000).step_by(50).map(|timestamp_ms| CursorEvent {
+        timestamp_ms, x: 0.5, y: 0.7, is_click: false, is_release: false,
+    }).collect();
+    let settings = serde_json::from_value(serde_json::json!({
+        "hide_when_idle":true, "idle_timeout":200, "loop_to_start":true, "loop_duration_ms":2000
+    })).unwrap();
+    let spring = SpringConfig { tension:170.0, friction:30.0, mass:1.0 };
+    let output = simulate_cursor_positions(&events, &spring, 24.0, 3000, &None, &settings);
+    let mut retained = events[..=20].to_vec();
+    retained.push(CursorEvent { timestamp_ms:1001, ..events[0].clone() });
+    let control = frames(&retained, true, 24.0);
+    for (actual, expected) in output.iter().zip(control) {
+        assert_eq!(actual.opacity, expected.opacity);
+        assert_eq!(actual.fade_blur_radius, expected.fade_blur_radius);
+    }
+    assert_eq!(output.last().unwrap().opacity, 0.0);
+}
+
+#[test]
 fn missing_or_future_events_do_not_draw_a_phantom_cursor_or_trail() {
     let events = [CursorEvent { is_release: false, timestamp_ms: 1000, x: 0.8, y: 0.7, is_click: false }];
     for fps in [24.0, 30.0, 60.0, 120.0] {
@@ -81,5 +101,31 @@ fn production_visibility_matches_sixty_hz_timeline_at_multiple_output_rates() {
             assert!((resampled.opacity as f64-opacity).abs()<1e-6);
             assert!((resampled.fade_blur_radius as f64-blur).abs()<1e-6);
         }
+    }
+}
+
+#[test]
+fn fractional_trim_samples_trail_alpha_at_the_output_time() {
+    let events = [CursorEvent { timestamp_ms: 0, x: 0.3, y: 0.4, is_click: false, is_release: false }];
+    let spring = SpringConfig { tension: 170.0, friction: 30.0, mass: 1.0 };
+    let settings = serde_json::from_value(serde_json::json!({
+        "trail_enabled": true, "trail_opacity": 0.7, "trail_length": 15
+    })).unwrap();
+    let typing = |time: f64| (220.0..520.0).contains(&time);
+    let range = crate::video_processing::export_range::ExportRange { start_ms: 3, end_ms: 900 };
+    for fps in [24.0, 30.0, 60.0, 120.0] {
+        let frames = simulate_cursor_range_with_activity(&events, &spring, fps, range,
+            &None, &settings, None, Some(&typing));
+        let mut fading = false;
+        for frame in frames {
+            let points = frame.trail_points();
+            if points.len() < 2 { continue; }
+            fading |= (0.01..0.99).contains(&frame.opacity);
+            for (index, point) in points.iter().enumerate() {
+                let alpha = index as f32 / points.len() as f32 * 0.7 * frame.opacity.clamp(0.0, 1.0);
+                assert!((point.alpha-alpha).abs()<1e-6, "{fps} fps: {} vs {alpha}", point.alpha);
+            }
+        }
+        assert!(fading);
     }
 }

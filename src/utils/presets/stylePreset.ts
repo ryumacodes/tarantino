@@ -34,6 +34,8 @@ function settings(value:unknown,template:object){
       });continue;
     }
     if(key==='webcamHideSilenceMs')assert(entry===null || (typeof entry==='number' && Number.isFinite(entry) && entry>=100 && entry<=60000),key);
+    else if(key==='loopDurationMs')assert(typeof entry==='number' && Number.isInteger(entry) && (entry===500 || (entry>=1000 && entry<=4000)),key);
+    else if(key==='rippleSize')assert(typeof entry==='number' && entry>=0 && entry<=1,key);
     else if(enums[key])assert(enums[key].includes(entry),key);
     else if(fallback===null)assert(entry===null || typeof entry==='string',key);
     else assert(typeof entry===typeof fallback && (typeof entry!=='number' || Number.isFinite(entry)),key);
@@ -46,6 +48,7 @@ export function parseStylePreset(value:unknown):StylePreset{
   assert(typeof value.id==='string' && value.id.length>0 && value.id.length<=128,'identifier');
   assert(typeof value.name==='string' && value.name.trim().length>0 && value.name.length<=120,'name');
   const visual=settings(value.visual,DEFAULT_VISUAL_SETTINGS);
+  if(record(value.visual) && value.visual.loopCursorPosition && value.visual.loopDurationMs===undefined)visual.loopDurationMs=500;
   // Absent legacy motion modes must stay absent rather than adopt new defaults.
   for(const key of ['screenMotionStyle','cursorMotionStyle','webcamLayout']){
     const entry=(value.visual as Record<string,unknown>)[key];

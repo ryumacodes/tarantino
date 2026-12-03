@@ -11,7 +11,8 @@ export function mergeRebuiltZooms(analysis: ZoomAnalysis, previous: ZoomAnalysis
       return [[start,Math.min(end,saved.start_time)],[Math.max(start,saved.end_time),end]]
         .filter(([a,b]) => b>a);
     });
-    for (const [start,end] of ranges) if (end-start>500) automatic.push({
+    const minimumDuration = block.kind === 'typing' ? 500 : 0;
+    for (const [start,end] of ranges) if (end - start > minimumDuration) automatic.push({
       ...block, id:`auto-${crypto.randomUUID()}`, start_time:start, end_time:end,
     });
   }

@@ -1,3 +1,4 @@
+import { isNotesShortcut } from '../utils/capture/notesShortcut';
 import { useEffect, useRef } from 'react';
 import { listen } from '@tauri-apps/api/event';
 
@@ -58,17 +59,17 @@ export const useCaptureShortcuts = ({
   }, []);
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) return;
       const key = event.key.toLowerCase();
       if (event.key === 'Escape') {
         if (showShortcuts) onCloseShortcuts();
         else if (showSpeakerNotes) onCloseSpeakerNotes();
         return;
       }
+      if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) return;
       if (event.metaKey && !event.altKey && !event.ctrlKey && key === '/') {
         event.preventDefault();
         onToggleShortcuts();
-      } else if (event.metaKey && event.altKey && !event.ctrlKey && key === '/') {
+      } else if (isNotesShortcut(event)) {
         event.preventDefault();
         onToggleSpeakerNotes();
       } else if (event.metaKey && event.altKey && event.ctrlKey && event.shiftKey && key === 'r') {

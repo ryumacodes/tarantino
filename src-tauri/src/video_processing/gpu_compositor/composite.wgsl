@@ -30,11 +30,6 @@ struct Uniforms {
     shadow_offset_x: f32,
     shadow_offset_y: f32,
     motion_blur_enabled: f32,
-    motion_blur_pan_intensity: f32,
-    motion_blur_zoom_intensity: f32,
-    velocity_x: f32,
-    velocity_y: f32,
-    velocity_scale: f32,
     webcam_opacity: f32,
     webcam_pos_x: f32,
     webcam_pos_y: f32,
@@ -81,11 +76,14 @@ struct Uniforms {
     shutter_now_x:f32, shutter_now_y:f32, shutter_now_w:f32, shutter_now_h:f32,
     cursor_start_x:f32,cursor_start_y:f32,cursor_start_size:f32,cursor_start_angle:f32,
     cursor_now_x:f32,cursor_now_y:f32,cursor_now_size:f32,cursor_now_angle:f32,
-    lens_camera_opacity:f32, webcam_mirrored:f32, cursor_fade_blur:f32, lens_camera_pad3:f32,
+    lens_camera_opacity:f32, webcam_mirrored:f32, cursor_fade_blur:f32, source_crop_width:f32,
     camera_left:f32, camera_top:f32, camera_width:f32, camera_height:f32,
     cursor_image_left:f32, cursor_image_top:f32, cursor_image_width:f32, cursor_image_height:f32,
     source_left:f32, source_top:f32, source_width:f32, source_height:f32,
     mask_left:f32, mask_top:f32, mask_width:f32, mask_height:f32,
+    previous_click_ms:f32, previous_click_x:f32, previous_click_y:f32,
+    oldest_click_ms:f32, oldest_click_x:f32, oldest_click_y:f32,
+    ripple_size:f32, click_padding:f32,
 };
 
 struct TrailPoint {
@@ -128,10 +126,8 @@ fn apply_source_detail(base:vec4<f32>,uv:vec2<f32>,dx:vec2<f32>,dy:vec2<f32>)->v
         dx*view.zw,dy*view.zw,detail.window,detail.content_strength.xy,detail.content_strength.z,lod);
 }
 fn sample_source_texture(uv: vec2<f32>) -> vec4<f32> {
-    let base=textureSampleLevel(source_tex, bilinear_sampler, source_view().xy + uv * source_view().zw, source_sampling_lod());
-    if(detail.content_strength.z<0.2){return base;}
     let extent=select(window_shutter_now().zw,window_shutter_start().zw,window_temporal_active());
-    return apply_source_detail(base,uv,vec2<f32>(1.0/extent.x,0),vec2<f32>(0,1.0/extent.y));
+    return read_with_clicks(uv,vec2<f32>(1.0/extent.x,0),vec2<f32>(0,1.0/extent.y),false);
 }
 
 fn sample_source_segment(uv:vec2<f32>,delta:vec2<f32>,count:i32) -> vec4<f32> {
@@ -141,9 +137,7 @@ fn sample_source_segment(uv:vec2<f32>,delta:vec2<f32>,count:i32) -> vec4<f32> {
     let along=delta/f32(count);
     let across=vec2<f32>(-texels.y,texels.x)/max(length(texels),0.000001)
         *exp2(source_sampling_lod())/size;
-    let base=textureSampleGrad(source_tex,cursor_motion_sampler,view.xy+uv*view.zw,
-        along*view.zw,across*view.zw);
-    return apply_source_detail(base,uv,along,across);
+    return read_with_clicks(uv,along,across,true);
 }
 
 fn sample_zoomed(uv: vec2<f32>) -> vec4<f32> {
@@ -219,34 +213,6 @@ fn sample_with_motion_blur(uv: vec2<f32>, pixel: vec2<f32>) -> vec4<f32> {
     }
     if (color.a<=0.0) {return vec4<f32>(0.0);}
     return vec4<f32>(sqrt(max(color.rgb/color.a,vec3<f32>(0.0))),color.a);
-}
-
-fn sample_window_motion_blur(uv: vec2<f32>) -> vec4<f32> {
-    let base = sample_source_texture(uv);
-    if (u.motion_blur_enabled < 0.5) {
-        return base;
-    }
-    let pan_speed = sqrt(u.velocity_x * u.velocity_x + u.velocity_y * u.velocity_y);
-    let pan_blur = min(pan_speed * u.motion_blur_pan_intensity * 0.008, 0.012);
-    let zoom_blur = min(abs(u.velocity_scale) * u.motion_blur_zoom_intensity * 0.006, 0.008);
-    if (pan_blur < 0.001 && zoom_blur < 0.001) {
-        return base;
-    }
-    var pan_dir = vec2<f32>(u.velocity_x, u.velocity_y);
-    let dir_mag = length(pan_dir);
-    if (dir_mag > 0.001) { pan_dir = pan_dir / dir_mag; } else { pan_dir = vec2<f32>(0.0); }
-    var color = vec4<f32>(0.0);
-    var total_weight = 0.0;
-    let samples = 12;
-    for (var i = 0; i < samples; i = i + 1) {
-        let t = f32(i) / f32(samples - 1) - 0.5;
-        let weight = 1.0 - abs(t) * 0.5;
-        let offset = (pan_dir * pan_blur + (uv - vec2<f32>(0.5)) * zoom_blur) * t;
-        let sample_uv = clamp(uv + offset, vec2<f32>(0.0), vec2<f32>(1.0));
-        color = color + sample_source_texture(sample_uv) * weight;
-        total_weight = total_weight + weight;
-    }
-    return color / total_weight;
 }
 
 fn is_inside_rounded_rect(pos: vec2<f32>, size: vec2<f32>, radius: f32) -> f32 {
@@ -359,6 +325,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pixel = vec2<i32>(i32(x), i32(y));
     let out_px = vec2<f32>(f32(x), f32(y));
 
+    ripple_output_pixel = out_px;
     let is_window = u.window_mode > 0.5;
     var px = out_px;
     if (is_window) { px = window_inverse_zoom(out_px); }
@@ -369,16 +336,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var result = backdrop;
     var front = vec4<f32>(0.0);
 
+    // A normalized footage UV addresses texel centers at (index + 0.5) / size.
+    let sample_pixel = out_px + vec2<f32>(0.5);
+    var sample_position = sample_pixel;
+    if (is_window) { sample_position = window_inverse_zoom(sample_pixel); }
     if (u.shadow_enabled > 0.5 && !(is_window && window_temporal_active())) {
-        let shadow_uv = vec2<f32>(px.x / u.output_width, px.y / u.output_height);
+        let shadow_uv = sample_position / vec2<f32>(u.output_width, u.output_height);
         let shadow = textureSampleLevel(shadow_tex, bilinear_sampler, shadow_uv, 0.0);
         blend_with_layer(&result,&front, shadow);
     }
 
-    let content_x = px.x - u.content_offset_x;
-    let content_y = px.y - u.content_offset_y;
+    let content_x = sample_position.x - u.content_offset_x;
+    let content_y = sample_position.y - u.content_offset_y;
     if (is_window && window_temporal_active()) {
-        blend_with_layer(&result,&front,window_temporal_content(out_px));
+        blend_with_layer(&result,&front,window_temporal_content(sample_pixel));
     } else if (content_x >= 0.0 && content_x < u.content_width && content_y >= 0.0 && content_y < u.content_height) {
         let input_x = content_x - u.input_offset_x;
         let input_y = content_y - u.input_offset_y;
@@ -386,9 +357,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let content_uv = vec2<f32>(input_x / u.input_width, input_y / u.input_height);
             var content_color: vec4<f32>;
             if (is_window) {
-                content_color = sample_window_motion_blur(content_uv);
+                content_color = sample_source_texture(content_uv);
             } else {
-                content_color = sample_with_motion_blur(content_uv,out_px);
+                content_color = sample_with_motion_blur(content_uv,sample_pixel);
             }
             let has_native_window_mask = textureDimensions(corner_mask_tex).x > 1u;
             let native_window_alpha = sample_window_mask(content_uv);
@@ -416,7 +387,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             u.content_offset_y + u.input_offset_y + u.cursor_y * u.input_height
         );
 
-        let ripple_color = vec3<f32>(u.ripple_r, u.ripple_g, u.ripple_b);
         let hl_color = vec3<f32>(u.cursor_highlight_r, u.cursor_highlight_g, u.cursor_highlight_b);
         let opacity = u.cursor_opacity;
 
@@ -445,53 +415,40 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
 
-        // 4b. Ripple effect (click_effect == 2)
-        if (u.ripple_progress > 0.001 && u.ripple_progress < 1.0 && u.click_effect > 1.5) {
-            let rpx = vec2<f32>(
-                u.content_offset_x + u.input_offset_x + u.ripple_x * u.input_width,
-                u.content_offset_y + u.input_offset_y + u.ripple_y * u.input_height
-            );
-            let dist = length(px - rpx);
-            let p = u.ripple_progress;
-            // Outer ring
-            let outer_r = (8.0 + p * 40.0) * s;
-            let ring = abs(dist - outer_r);
-            let ring_alpha = 1.0 - smoothstep(0.0, 2.5, ring);
-            let fade = (1.0 - p) * 0.6;
-            if (ring_alpha * fade > 0.001) {
-                blend_with_layer(&result,&front, vec4<f32>(ripple_color, ring_alpha * fade));
-            }
-            // Inner fill (first 50%)
-            if (p < 0.5) {
-                let inner_r = (4.0 + p * 20.0) * s;
-                let inner_alpha = (0.5 - p) * 0.4;
-                let inner_mask = 1.0 - smoothstep(inner_r - 0.5, inner_r + 0.5, dist);
-                if (inner_mask * inner_alpha > 0.001) {
-                    blend_with_layer(&result,&front, vec4<f32>(ripple_color, inner_mask * inner_alpha));
-                }
-            }
-        }
-
         // 4c. Circle highlight (click_effect == 1)
-        if (u.circle_hl_progress > 0.001 && u.circle_hl_progress < 1.0 && u.click_effect > 0.5 && u.click_effect < 1.5) {
-            let hl_px = vec2<f32>(
-                u.content_offset_x + u.input_offset_x + u.circle_hl_x * u.input_width,
-                u.content_offset_y + u.input_offset_y + u.circle_hl_y * u.input_height
-            );
-            let dist = length(px - hl_px);
-            let p = u.circle_hl_progress;
-            let radius = 20.0 * s;
-            let alpha = 1.0 - p;
-            // Fill
-            let fill_mask = 1.0 - smoothstep(radius - 0.5, radius + 0.5, dist);
-            if (fill_mask * alpha * 0.24 > 0.001) {
-                blend_with_layer(&result,&front, vec4<f32>(hl_color, fill_mask * alpha * 0.24));
-            }
-            // Stroke
-            let stroke_ring = abs(dist - radius);
-            let stroke_mask = 1.0 - smoothstep(0.0, 2.0, stroke_ring);
-            if (stroke_mask * alpha * 0.8 > 0.001) {
-                blend_with_layer(&result,&front, vec4<f32>(hl_color, stroke_mask * alpha * 0.8));
+        if (u.click_effect > 0.5 && u.click_effect < 1.5 &&
+            (u.circle_hl_progress > 0.0 || u.previous_click_ms > 0.0 || u.oldest_click_ms > 0.0)) {
+            let clicks = array<vec3<f32>,3>(
+                vec3<f32>(u.oldest_click_ms / 450.0, u.oldest_click_x, u.oldest_click_y),
+                vec3<f32>(u.previous_click_ms / 450.0, u.previous_click_x, u.previous_click_y),
+                vec3<f32>(u.circle_hl_progress, u.circle_hl_x, u.circle_hl_y));
+            let cropped_size = vec2<f32>(textureDimensions(source_tex)) * source_view().zw;
+            let input_size = vec2<f32>(u.input_width, u.input_height);
+            let local_extent = input_size * select(u.zoom_scale, 1.0, is_window);
+            let projected_extent = select(local_extent, window_shutter_now().zw, is_window);
+            let footprint = cropped_size / projected_extent;
+            let aa = 1.5 * max(1.0, max(footprint.x, footprint.y));
+            let video_width = cropped_size.x / u.source_crop_width;
+            for (var index = 0; index < 3; index++) {
+                let click = clicks[index];
+                let p = click.x;
+                if (p <= 0.0 || p >= 0.9) { continue; }
+                let hl_px = vec2<f32>(u.content_offset_x + u.input_offset_x,
+                    u.content_offset_y + u.input_offset_y) + click.yz * input_size;
+                let dist = length((px - hl_px) * cropped_size / local_extent);
+                let radius = video_width * mix(0.002, 0.03, 1.0 - pow(1.0 - p, 3.0));
+                let alpha = smoothstep(0.0, 0.15, p) * (1.0 - smoothstep(0.15, 0.9, p));
+                if (dist <= radius + aa) {
+                    let fill = 1.0 - smoothstep(radius - aa, radius + aa, dist);
+                    let half_width = 0.0007 * video_width;
+                    let rim = 0.5 * (1.0 - smoothstep(half_width, half_width + aa, abs(dist - radius)));
+                    let visible_fill = fill * (1.0 - rim);
+                    let coverage = rim + visible_fill;
+                    if (coverage > 0.0) {
+                        let color = hl_color * (visible_fill / coverage);
+                        blend_with_layer(&result, &front, vec4<f32>(color, coverage * 0.6 * alpha));
+                    }
+                }
             }
         }
 

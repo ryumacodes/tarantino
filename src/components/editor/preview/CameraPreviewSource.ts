@@ -31,16 +31,29 @@ export class CameraPreviewSource {
     if(!this.ready || !this.video || !this.texture || this.video.readyState<2)return null;
     const state=useEditorStore.getState(),sample=previewSample(state,state.currentTime);
     if(sample.sourceTime===null || !state.hasWebcam)return null;
-    const camera=sampleWebcam(state.visualSettings,state.webcamKeyframes,sample.sourceTime,this.silence);
-    const opacity=this.opacity[Math.floor(sample.sourceTime*120/1000+1e-7)];
-    if(!camera.visible && !opacity?.rect)return null;
-    const bounds=containWebcam(camera.x,camera.y,camera.size,width,height);
-    const side=bounds.size*width;
+    const trajectory = this.opacity[Math.floor(sample.sourceTime * 120 / 1000 + 1e-7)];
+    const opacity = trajectory ? trajectory.stage * (lens ? trajectory.lens_content : 1) : 1;
+    if (opacity <= 0) return null;
+
+    const camera = sampleWebcam(state.visualSettings, state.webcamKeyframes, sample.sourceTime, this.silence);
+    if (!camera.visible && !trajectory?.rect) return null;
+
+    let rect: CameraLayerFrame['rect'];
+    if (trajectory?.rect) {
+      const [x, y, w, h] = trajectory.rect;
+      rect = [x * width, y * height, w * width, h * height];
+    } else if (camera.layout === 'fullscreen') {
+      rect = [0, 0, width, height];
+    } else {
+      const bounds = containWebcam(camera.x, camera.y, camera.size, width, height);
+      const side = bounds.size * width;
+      rect = [bounds.x * width - side / 2, bounds.y * height - side / 2, side, side];
+    }
     return {texture:this.texture,sourceWidth:this.video.videoWidth,sourceHeight:this.video.videoHeight,
-      rect:opacity?.rect?[opacity.rect[0]*width,opacity.rect[1]*height,opacity.rect[2]*width,opacity.rect[3]*height]:camera.layout==='fullscreen'?[0,0,width,height]:[bounds.x*width-side/2,bounds.y*height-side/2,side,side],
+      rect,
       shape:camera.layout==='fullscreen'?'fullscreen':camera.shape,
       mirrored:state.visualSettings.webcamMirrored ?? false,
-      opacity:opacity ? opacity.stage*(lens?opacity.lens_content:1):1};
+      opacity};
   }
   dispose(){this.setVideo(null);}
 }

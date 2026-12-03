@@ -60,10 +60,14 @@ impl ExportAcceleration {
     }
 
     pub fn encoder_filter(&self, target_fps: u32) -> String {
-        match self {
-            Self::Vaapi { .. } => format!("fps={target_fps},format=nv12,hwupload"),
-            _ => format!("fps={target_fps},format=yuv420p"),
-        }
+        let (format, upload) = match self {
+            Self::Vaapi { .. } => ("nv12", ",hwupload"),
+            _ => ("yuv420p", ""),
+        };
+        // Preserve the compositor's sRGB transfer when converting RGB to limited-range YUV.
+        // Hardware encoders read color tags from individual input frames.
+        let tags = "setparams=range=limited:color_primaries=bt709:color_trc=iec61966-2-1:colorspace=bt709";
+        format!("fps={target_fps},scale=out_color_matrix=bt709:out_range=tv,format={format},{tags}{upload}")
     }
 }
 
@@ -372,7 +376,7 @@ mod tests {
         };
         assert_eq!(
             acceleration.encoder_filter(60),
-            "fps=60,format=nv12,hwupload"
+            "fps=60,scale=out_color_matrix=bt709:out_range=tv,format=nv12,setparams=range=limited:color_primaries=bt709:color_trc=iec61966-2-1:colorspace=bt709,hwupload"
         );
         let settings: ExportSettings = serde_json::from_value(serde_json::json!({
             "format": "mp4", "codec": "h264", "quality": "high"

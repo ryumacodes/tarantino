@@ -1,5 +1,5 @@
 import type { EditorActions, EditorState } from '../../stores/editor/types';
-import { previewSample } from './previewTimeline';
+import { zoomEditSourceTime } from './sourceTimeResolver';
 
 export function splitTimelineAtTime(
   state: EditorState & EditorActions,
@@ -7,8 +7,8 @@ export function splitTimelineAtTime(
   zoomId: string | null,
 ): string[] {
   if (zoomId !== null) {
-    const sourceTime = previewSample(state, time).sourceTime;
-    if (sourceTime !== null) state.splitZoomBlockAtTime(zoomId, Math.round(sourceTime));
+    const sourceTime = zoomEditSourceTime(state, time);
+    if (sourceTime !== null) state.splitZoomBlockAtTime(zoomId, sourceTime);
     return [];
   }
   return state.cutClipsAtTime(time);

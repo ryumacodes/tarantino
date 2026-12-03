@@ -1,31 +1,40 @@
+import type {CursorEffectImpl} from './CursorEffect';
+import { mouseSidecarPath } from '../../../utils/motion/mouseSidecarPath';
 import { sourceTextureTransform } from '../../../utils/motion/sourceTextureTransform';
+import {InstantZoomWindows} from '../../../utils/motion/instantZoom';
+import {exportZoomBlocks} from '../../../utils/motion/zoomTrajectory';
 import {MaskBoundsEditor} from './MaskBoundsEditor';
 import type {PreviewCameraMotion} from '../../../utils/motion/cursorShutter';
-import {continuousPreviewMotion,type PreviewMotionSample} from '../../../utils/motion/previewContinuity';
+import {shutterMipLevel} from '../../../utils/motion/shutterMipLevel';
 import {windowShutter} from '../../../utils/motion/windowShutter';
 import {TemporalWindowPreview,type TemporalWindowFrame} from './TemporalWindowPreview';
 import { previewCameraFramePose, previewCameraVelocity } from '../../../utils/motion/previewCamera';
 import type { SourceCrop } from '../../../utils/sourceCrop';
 import { resolveSourceCrop } from '../../../utils/sourceCrop';
+import { CutPresentation } from '../../../utils/timeline/cutPresentation';
 import { previewSample } from '../../../utils/timeline/previewTimeline';
 import { useShallow } from 'zustand/react/shallow';
 import { selectVideoInputs } from './hooks/videoInputs';
 import React, { useRef, useState, useEffect, useMemo, Suspense } from 'react';
 import { useThree, useFrame } from '@react-three/fiber';
+import { clear, peek } from 'suspend-react';
 import { Html } from '@react-three/drei';
 import * as THREE from 'three';
-import { convertFileSrc } from '@tauri-apps/api/core';
+import { convertFileSrc, invoke, Resource } from '@tauri-apps/api/core';
 import { useEditorStore } from '../../../stores/editor';
+import type { PreparedPicture } from './playback/usePreparedPicture';
 import { VideoMaterial, VideoFallback, LinuxNativeVideoOverlay } from './VideoMaterial';
 import { BackgroundPlane } from './BackgroundPlane';
 import { VideoShadow } from './VideoShadow';
-import { isLinuxRuntime } from '../../../utils/platform';
+import { isLinuxRuntime, isMacRuntime } from '../../../utils/platform';
 
 import { contentInset, previewGeometry } from '../../../utils/previewGeometry';
 import { useCameraTrajectory } from './hooks/useCameraTrajectory';
 import {previewCameraPair} from '../../../utils/motion/previewCameraPair';
 
 interface VideoTransform {
+  timelineTime?: number;
+  sample?: ReturnType<typeof previewSample>;
   scale: number;
   scaleY?: number;
   offsetX: number;
@@ -37,6 +46,7 @@ interface VideoTransform {
 }
 
 interface VideoViewerProps {
+  cursorEffectRef:React.RefObject<CursorEffectImpl|null>;
   cameraMotionRef:React.MutableRefObject<PreviewCameraMotion|null>;
   temporalWindowActive: React.MutableRefObject<boolean>;
   showMouseOverlay: boolean;
@@ -46,6 +56,7 @@ interface VideoViewerProps {
 }
 
 export const VideoViewer = React.memo(function VideoViewer({
+  cursorEffectRef,
   showMouseOverlay,
   cameraMotionRef,
   temporalWindowActive,
@@ -65,11 +76,18 @@ export const VideoViewer = React.memo(function VideoViewer({
     captureMode,
     outputWidth, outputHeight,
   } = useEditorStore(useShallow(selectVideoInputs));
+  const zoomAnalysis = useEditorStore(state => state.zoomAnalysis);
+  const instantWindows = useMemo(() => new InstantZoomWindows(exportZoomBlocks(zoomAnalysis, visualSettings)),
+    [zoomAnalysis, visualSettings]);
   const displayViewRef=useRef<SourceCrop>({x:0,y:0,width:1,height:1});
+  const cut = useMemo(() => new CutPresentation(isMacRuntime && videoFilePath
+    ? fromMs => invoke<number[]>('get_video_picture_boundaries', { filePath: videoFilePath, fromMs })
+    : undefined), [videoFilePath]);
   const meshRef = useRef<THREE.Mesh>(null);
   const groupRef = useRef<THREE.Group>(null);
   const { viewport,gl,invalidate } = useThree();
   useEffect(() => { invalidate(2); });
+  const preparedPicture = useRef<PreparedPicture | null>(null);
   const nativeMaskRef=useRef<THREE.Texture|null>(null);
   const shadowTextureRef=useRef<THREE.Texture|null>(null);
   const shutterRef=useRef<ReturnType<typeof windowShutter>|null>(null);
@@ -81,27 +99,48 @@ export const VideoViewer = React.memo(function VideoViewer({
   useEffect(()=>()=>whiteMask.dispose(),[whiteMask]);
   const bufferSize=useMemo(()=>new THREE.Vector2(),[]);
 
-  const [videoUrl, setVideoUrl] = useState<string | null>(null);
+  const [source, setSource] = useState<{path: string; url: string; previewFile?: string; startMs: number; axisReflection: boolean} | null>(null);
   const [videoError, setVideoError] = useState<string | null>(null);
   const [linuxNativeOverlayEnabled, setLinuxNativeOverlayEnabled] = useState(false);
 
   useEffect(() => {
+    let cancelled = false;
+    let release: (() => void) | undefined;
     const loadVideo = async () => {
       if (videoFilePath) {
         try {
-          const url = convertFileSrc(videoFilePath);
-          setVideoUrl(url);
+          const [startMs, axisReflection, preview] = isMacRuntime
+            ? await invoke<[number, boolean, [number,string] | null]>('get_video_preview_presentation', { filePath: videoFilePath })
+            : [0, false, null] as const;
+          const url = convertFileSrc(preview?.[1] ?? videoFilePath);
+          if (preview) {
+            const resource = new Resource(preview[0]);
+            release = () => {
+              const texture = peek([url]);
+              if (texture instanceof THREE.VideoTexture) {
+                texture.dispose();
+                texture.image.pause();
+                texture.image.removeAttribute('src');
+                texture.image.load();
+              }
+              clear([url]);
+              void resource.close().catch(console.error);
+            };
+          }
+          if (cancelled) { release?.(); return; }
+          setSource({path: videoFilePath, url, previewFile:preview?.[1], startMs, axisReflection});
           setVideoError(null);
 
-          const mouseFilePath = videoFilePath.replace('.mp4', '.mouse.json');
-          loadMouseEvents(mouseFilePath);
+          loadMouseEvents(mouseSidecarPath(videoFilePath));
         } catch (err) {
-          console.error('VideoViewer: Failed to convert file path:', err);
+          if (cancelled) return;
+          console.error('VideoViewer: Failed to load source:', err);
           setVideoError(`Failed to load video: ${err}`);
         }
       }
     };
-    loadVideo();
+    void loadVideo();
+    return () => { cancelled = true; release?.(); };
   }, [videoFilePath, loadMouseEvents]);
 
   const output = { width: outputWidth, height: outputHeight };
@@ -129,22 +168,27 @@ export const VideoViewer = React.memo(function VideoViewer({
     ?Math.max(1,Math.min(paddedWidth,paddedHeight)*visualSettings.cornerRadius/200):0;
   const inputShortSide=Math.min(planeWidth,planeHeight)*output.width/basePlaneWidth;
 
-  const { frames: cameraFrames, error: motionError } = useCameraTrajectory();
+  const { framesAt, error: motionError } = useCameraTrajectory();
 
-  const previousMotion = useRef<PreviewMotionSample|null>(null);
   useEffect(()=>()=>{cameraMotionRef.current=null;},[cameraMotionRef]);
   useFrame(() => {
     const state = useEditorStore.getState();
-    window.__TARANTINO_CURRENT_TIME = previewSample(state, state.currentTime).sourceTime ?? 0;
-    if (!meshRef.current) {cameraMotionRef.current=null;return;}
+    const timelineTime = preparedPicture.current?.timelineMs ?? cut.time(state);
+    videoTransformRef.current.timelineTime = timelineTime;
+    if (!meshRef.current) {
+      videoTransformRef.current.sample = previewSample(state, timelineTime);
+      window.__TARANTINO_CURRENT_TIME = videoTransformRef.current.sample.sourceTime ?? 0;
+      cameraMotionRef.current = null;
+      return;
+    }
     const frameRate=state.exportSettings.format==='gif'?Math.min(state.exportSettings.frameRate,30):state.exportSettings.frameRate;
-    const pair=previewCameraPair(state,state.currentTime,cameraFrames,frameRate);
-    const {sample}=pair;
-    const motionSample:PreviewMotionSample={playing:state.isPlaying,revision:state.playbackRevision,
-      clipId:sample.clipId,sourceTime:sample.sourceTime,sourcePath:sample.sourceFilePath??state.videoFilePath,
-      rate:sample.rate,trajectory:cameraFrames,clips:state.clips,tracks:state.tracks};
-    const continuous=pair.canBlur&&continuousPreviewMotion(previousMotion.current,motionSample);
-    previousMotion.current=motionSample;
+    const cameraFrames=framesAt(timelineTime);
+    const pair=previewCameraPair(state,timelineTime,cameraFrames,frameRate);
+    videoTransformRef.current.sample = pair.sample;
+    window.__TARANTINO_CURRENT_TIME = pair.sample.sourceTime ?? 0;
+    const continuous=pair.canBlur;
+    const cameraBlurScale = instantWindows.cameraBlurScale(timelineTime, pair.fps,
+      time => previewSample(state, time).sourceTime);
     const previous = pair.before;
     const pose = previewCameraFramePose(pair.now,
       captureMode==='window',planeWidth,planeHeight);
@@ -152,20 +196,31 @@ export const VideoViewer = React.memo(function VideoViewer({
       captureMode==='window',planeWidth,planeHeight);
     cameraMotionRef.current=motionError||!videoFilePath?null:{now:pose,before,frames:cameraFrames,
       beforeSourceTime:pair.beforeSourceTime,beforeCursorHidden:pair.beforeCursorHidden,
-      fps:pair.fps,continuous:isPlaying&&continuous,timelineTime:state.currentTime,revision:state.playbackRevision};
+      fps:pair.fps,continuous,cameraBlurScale,
+      timelineTime,revision:state.playbackRevision};
     gl.getDrawingBufferSize(bufferSize);
     const renderWidth=Math.max(1,Math.round(bufferSize.x*basePlaneWidth/viewport.width));
     const renderHeight=Math.max(1,Math.round(bufferSize.y*basePlaneHeight/viewport.height));
     const pixelsPerUnit=renderWidth/basePlaneWidth;
     renderSize.current={width:renderWidth,height:renderHeight,pixelsPerUnit};
     shutterRef.current=windowShutter(pose,before,{width:renderWidth,height:renderHeight,
-      planeWidth,planeHeight,pixelsPerUnit},{continuous:isPlaying&&continuous,
+      planeWidth,planeHeight,pixelsPerUnit},{continuous,
       samplesPerSecond:pair.fps,rate:1,
-      pan:visualSettings.motionBlurPanIntensity/100,zoom:visualSettings.motionBlurZoomIntensity/100});
+      pan:cameraBlurScale*visualSettings.motionBlurPanIntensity/100,zoom:cameraBlurScale*visualSettings.motionBlurZoomIntensity/100});
+    if (visualSettings.clickEffect === 'ripple' && cursorEffectRef.current) {
+      const window = captureMode === 'window';
+      const halfWidth = planeWidth * (window ? pose.scale : 1) / (2*viewport.width);
+      const halfHeight = planeHeight * (window ? pose.scaleY??pose.scale : 1) / (2*viewport.height);
+      const x = 0.5 + (window ? pose.offsetX/viewport.width : 0);
+      const y = 0.5 + (window ? pose.offsetY/viewport.height : 0);
+      const material = meshRef.current.material;
+      cursorEffectRef.current.setRippleSurface(x-halfWidth,y-halfHeight,x+halfWidth,y+halfHeight,
+        material instanceof THREE.MeshBasicMaterial ? material.alphaMap : null);
+    }
     const {offsetX,offsetY}=pose;
     displayViewRef.current=pose.view;
     velocityRef.current=previewCameraVelocity(pose,before,planeWidth,planeHeight,
-      pair.fps,1,isPlaying && continuous);
+      pair.fps,cameraBlurScale,continuous);
 
     if (captureMode === 'window') {
       if (groupRef.current) {
@@ -193,6 +248,15 @@ export const VideoViewer = React.memo(function VideoViewer({
     videoTransformRef.current.planeHeight = planeHeight;
   },-2);
 
+  const sourceMipLimit=(width:number,height:number)=>{
+    const shutter=shutterRef.current;
+    if(!shutter)return undefined;
+    const render=renderSize.current;
+    const start=visualSettings.motionBlurEnabled && shutter.active ? shutter.before : shutter.now;
+    return shutterMipLevel([width,height],start,shutter.now,[render.width,render.height],
+      isPlaying?6:16,isPlaying?16:4);
+  };
+
   const temporalFrame=():TemporalWindowFrame|null=>{
     const shutter=shutterRef.current,material=meshRef.current?.material;
     if(!visualSettings.motionBlurEnabled||!shutter?.active||linuxNativeOverlayEnabled
@@ -214,7 +278,7 @@ export const VideoViewer = React.memo(function VideoViewer({
       sourceSize:[(material.map.isRenderTargetTexture?(material.map.image as {width:number}).width:originalSource.width)*sourceScaleX,
         (material.map.isRenderTargetTexture?(material.map.image as {height:number}).height:originalSource.height)*sourceScaleY],
       cornerRadius:radius*width/output.width,hasNativeMask:!!nativeMaskRef.current,
-      shadowEnabled:visualSettings.shadowEnabled,sourceTransform,
+      shadowEnabled:visualSettings.shadowEnabled,ripple:cursorEffectRef.current?.hasRipple ? cursorEffectRef.current.shutterRipple : undefined,sourceTransform,
       maskTransform:nativeMaskRef.current?.matrix}};
   };
 
@@ -248,7 +312,7 @@ export const VideoViewer = React.memo(function VideoViewer({
     );
   }
 
-  if (!videoUrl) {
+  if (!source || source.path !== videoFilePath) {
     return (
       <group ref={groupRef}>
         <BackgroundPlane width={basePlaneWidth} height={basePlaneHeight} settings={visualSettings} />
@@ -272,15 +336,24 @@ export const VideoViewer = React.memo(function VideoViewer({
       <BackgroundPlane width={basePlaneWidth} height={basePlaneHeight} settings={visualSettings} />
       <group ref={groupRef}>
       <VideoShadow textureRef={shadowTextureRef} canvasWidth={basePlaneWidth} canvasHeight={basePlaneHeight}
-        inputWidth={Math.round(planeWidth/basePlaneWidth*output.width)}
-        inputHeight={Math.round(planeHeight/basePlaneHeight*output.height)}
+        inputWidth={planeWidth/basePlaneWidth*output.width}
+        inputHeight={planeHeight/basePlaneHeight*output.height}
         outputWidth={output.width} outputHeight={output.height} settings={visualSettings} />
       <mesh ref={meshRef} scale={[planeWidth, planeHeight, 1]}>
         <planeGeometry args={[1, 1]} />
         <Suspense fallback={<VideoFallback />}>
           <VideoMaterial
+            cursorEffectRef={cursorEffectRef}
+            cut={cut}
+            presentationRef={videoTransformRef}
+            mipLimit={sourceMipLimit}
             viewRef={displayViewRef}
-            videoUrl={videoUrl}
+            videoUrl={source.url}
+            originalFile={source.path}
+            previewFile={source.previewFile}
+            preparedPicture={preparedPicture}
+            firstVideoTimeMs={source.startMs}
+            axisReflection={source.axisReflection}
             isPlaying={isPlaying}
             cornerRadius={visualSettings.cornerRadius}
             cornerRadiusRatio={outputCornerRadius/inputShortSide}
@@ -301,7 +374,8 @@ export const VideoViewer = React.memo(function VideoViewer({
       </mesh>
       </group>
       <TemporalWindowPreview original={groupRef} activeRef={temporalWindowActive}
-        canvasWidth={basePlaneWidth} canvasHeight={basePlaneHeight} getFrame={temporalFrame}/>
+        canvasWidth={basePlaneWidth} canvasHeight={basePlaneHeight} getFrame={temporalFrame}
+        onRippleRendered={()=>cursorEffectRef.current?.markFootageRipple()}/>
     </>
   );
 });

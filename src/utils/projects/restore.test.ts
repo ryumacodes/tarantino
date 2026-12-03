@@ -31,12 +31,12 @@ it('loads short saved zoom ranges and retains a positive tail after source bound
 it('restores saved edits and capture geometry while clearing runtime state',()=>{
   const state=useEditorStore.getState();
   const saved=createProjectDocument({...state,projectTitle:'Saved cut',captureMode:'window',
-    screenResolution:{width:1470,height:956},scaleFactor:2,trimStart:100,trimEnd:500});
+    screenResolution:{width:1470,height:956},scaleFactor:2,trimStart:17.5,trimEnd:500.25});
   useEditorStore.setState({isPlaying:true,thumbnails:['old'],thumbnailsLoading:true,
     mouseEventsLoading:true,previewZoomLoading:true,currentTime:900});
   useEditorStore.setState(restoredProjectState(saved,useEditorStore.getState()));
   expect(useEditorStore.getState()).toMatchObject({projectTitle:'Saved cut',captureMode:'window',
-    screenResolution:{width:1470,height:956},scaleFactor:2,trimStart:100,trimEnd:500,
+    screenResolution:{width:1470,height:956},scaleFactor:2,trimStart:17.5,trimEnd:500.25,
     recordingRevision:5,isPlaying:false,currentTime:0,thumbnails:[],thumbnailsLoading:false,
     mouseEventsLoading:false,previewZoomLoading:false,canUndo:false});
 });

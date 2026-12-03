@@ -41,6 +41,8 @@ pub async fn notify_editor_ready(
     editor.set_title("Tarantino — Editor")?;
     editor.show()?;
     editor.set_focus()?;
+    #[cfg(target_os = "macos")]
+    editor.as_ref().set_focus()?;
 
     Ok(())
 }

@@ -16,14 +16,18 @@ impl Control {
     }
 }
 struct Job { id: String, control: Arc<Control> }
-static JOBS: LazyLock<Mutex<HashMap<String, Job>>> = LazyLock::new(Default::default);
+static JOBS: LazyLock<Mutex<HashMap<(String, bool), Job>>> = LazyLock::new(Default::default);
 
-pub(super) fn begin(owner: &str) -> String {
+#[cfg(test)]
+pub(super) fn begin(owner: &str) -> String { begin_range(owner, false) }
+
+fn begin_range(owner: &str, additional_range: bool) -> String {
+    let key = (owner.to_owned(), additional_range);
     let id = uuid::Uuid::new_v4().to_string();
     let mut jobs = JOBS.lock();
-    let input = jobs.get(owner).map_or_else(Default::default, |old| old.control.input.fork());
+    let input = jobs.get(&key).map_or_else(Default::default, |old| old.control.input.fork());
     let job = Job { id: id.clone(), control: Arc::new(Control { input, ..Default::default() }) };
-    if let Some(old) = jobs.insert(owner.into(), job) {
+    if let Some(old) = jobs.insert(key, job) {
         old.control.cancelled.store(true, Ordering::Relaxed);
     }
     id
@@ -40,16 +44,21 @@ pub(super) fn finish(id: &str) {
 
 fn cancel(owner: &str, id: Option<&str>) {
     let mut jobs = JOBS.lock();
-    if jobs.get(owner).is_some_and(|job| id.is_none_or(|id| job.id == id)) {
-        let job = jobs.remove(owner).unwrap();
-        job.control.cancelled.store(true, Ordering::Relaxed);
-    }
+    jobs.retain(|(window, _), job| {
+        if window == owner && id.is_none_or(|id| id == job.id) {
+            job.control.cancelled.store(true, Ordering::Relaxed);
+            return false;
+        }
+        true
+    });
 }
 
 pub fn cancel_for_window(owner: &str) { cancel(owner, None); }
 
 #[tauri::command]
-pub fn begin_cursor_preview(window: tauri::WebviewWindow) -> String { begin(window.label()) }
+pub fn begin_cursor_preview(window: tauri::WebviewWindow, additional_range: Option<bool>) -> String {
+    begin_range(window.label(), additional_range.unwrap_or(false))
+}
 
 #[tauri::command]
 pub fn cancel_cursor_preview(window: tauri::WebviewWindow, job_id: String) {
@@ -59,6 +68,25 @@ pub fn cancel_cursor_preview(window: tauri::WebviewWindow, job_id: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn trim_and_whole_timeline_jobs_can_finish_or_restart_independently() {
+        let owner = uuid::Uuid::new_v4().to_string();
+        let selected = begin_range(&owner, false);
+        let whole = begin_range(&owner, true);
+        let old = acquire(&whole).unwrap();
+        let replacement = begin_range(&owner, true);
+        assert!(old.check().is_err());
+        finish(&whole);
+        assert!(acquire(&selected).unwrap().check().is_ok());
+        assert!(acquire(&replacement).unwrap().check().is_ok());
+        cancel(&owner, Some(&selected));
+        assert!(acquire(&replacement).unwrap().check().is_ok());
+        let selected = begin_range(&owner, false);
+        cancel_for_window(&owner);
+        assert!(acquire(&selected).is_err());
+        assert!(acquire(&replacement).is_err());
+    }
+
     #[test]
     fn cancelled_or_replaced_jobs_cannot_block_or_cancel_their_successors() {
         let owner = uuid::Uuid::new_v4().to_string();

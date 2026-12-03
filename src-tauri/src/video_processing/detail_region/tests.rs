@@ -5,6 +5,76 @@ fn full(size: [u32; 2], scale: f64) -> Option<Plan> {
 }
 
 #[test]
+fn projected_crop_maps_back_to_texture_pixels_with_independent_axes() {
+    // Texture crop [50,20,100,40] is stretched to a 400x240 stage rectangle.
+    let result = projected([200, 100], [0.25, 0.2, 0.5, 0.4],
+        [30.0, 40.0, 400.0, 240.0], [110.0, 100.0, 160.0, 120.0]).unwrap();
+    assert_eq!(result.region, [70, 30, 40, 20]);
+    assert_eq!(result.output_window, [0.35, 0.3, 0.2, 0.2]);
+    assert_eq!(result.scale, 4);
+    assert_eq!(result.output_size, [160, 80]);
+}
+
+#[test]
+fn projected_tiles_cover_inverse_samples_for_fractional_views() {
+    let size = [257, 131];
+    for view in [[0.0, 0.0, 1.0, 1.0], [0.123, 0.072, 0.713, 0.831]] {
+        for rectangle in [[-100.3, -80.7, 700.5, 400.25], [31.0, 22.0, 300.0, 100.0]] {
+            let visible = [50.25, 30.75, 180.5, 60.25];
+            let tile = projected(size, view, rectangle, visible).unwrap();
+            for axis in 0..2 {
+                // Independent inverse of the compositor's source-UV transform.
+                let pixel = |position: f64| (view[axis] +
+                    (position - rectangle[axis]) / rectangle[axis + 2] * view[axis + 2])
+                    * size[axis] as f64;
+                let start = (pixel(visible[axis]) + 0.0001).floor().max(0.0);
+                let end = (pixel(visible[axis] + visible[axis + 2]) - 0.0001)
+                    .ceil().min(size[axis] as f64);
+                assert_eq!(tile.region[axis], start as u32);
+                assert_eq!(tile.region[axis + 2], (end - start) as u32);
+            }
+        }
+    }
+}
+
+#[test]
+fn shutter_tile_covers_pan_resize_and_offscreen_crossing() {
+    let size = [257, 131];
+    let view = [0.123, 0.072, 0.713, 0.831];
+    let visible = [50.25, 30.75, 180.5, 60.25];
+    for rectangles in [
+        [[-100.3, -80.7, 700.5, 400.25], [31.0, 22.0, 300.0, 100.0]],
+        [[-800.0, -400.0, 500.0, 250.0], [800.0, 400.0, 500.0, 250.0]],
+    ] {
+        let tile = projected_shutter(size, view, rectangles, visible).unwrap();
+        for step in 0..=100 {
+            let t = step as f64 / 100.0;
+            for axis in 0..2 {
+                for edge in [visible[axis], visible[axis] + visible[axis + 2]] {
+                    let uv = |r: [f64; 4]| view[axis] +
+                        (edge - r[axis]) / r[axis + 2] * view[axis + 2];
+                    // Temporal sampling interpolates endpoint UVs, not inverse rectangles.
+                    let position = (uv(rectangles[0]) * (1.0 - t) + uv(rectangles[1]) * t)
+                        .clamp(0.0, 1.0) * size[axis] as f64;
+                    assert!(position + 0.0001 >= tile.region[axis] as f64);
+                    assert!(position - 0.0001 <= (tile.region[axis] + tile.region[axis + 2]) as f64);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn shutter_union_obeys_output_limits_after_combining_endpoints() {
+    let size = [8000, 1];
+    let view = [0.0, 0.0, 1.0, 1.0];
+    let visible = [0.0, 0.0, 100.0, 2.0];
+    let rectangles = [[0.0, 0.0, 16000.0, 2.0], [-15900.0, 0.0, 16000.0, 2.0]];
+    for rectangle in rectangles { assert!(projected(size, view, rectangle, visible).is_some()); }
+    assert!(projected_shutter(size, view, rectangles, visible).is_none());
+}
+
+#[test]
 fn magnification_and_memory_limits_select_scale_or_bypass() {
     assert_eq!(full([100, 80], 2.4999).unwrap().scale, 2);
     assert_eq!(full([100, 80], 2.5).unwrap().scale, 4);

@@ -7,7 +7,9 @@ export class SourceThumbnailCache {
   private pending = new Map<number,Promise<void>>();
   private failed = new Set<number>();
   constructor(private load: Loader, private limit = 192) {}
-  key(time: number) { return Math.round(time*1000)/1000; }
+  // Use the native frame sampler's time base so opposite sides of a frame
+  // boundary do not share a thumbnail after rounding to a microsecond.
+  key(time: number) { return Math.round(time*720000)/720000; }
   get(time: number) { return this.images.get(this.key(time)); }
   async ensure(times: number[]) {
     const keys = [...new Set(times.filter(time => Number.isFinite(time) && time>=0).map(time=>this.key(time)))];

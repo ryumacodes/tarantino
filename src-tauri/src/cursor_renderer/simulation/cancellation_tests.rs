@@ -45,7 +45,7 @@ fn checkpoints_preserve_completed_frames() {
     for until in [None, Some(1501)] {
         let expected = simulate_cursor_frames_until(&events(), &spring, 120.0, 5000,
             &None, &settings, 0, 120.0, None, None, None, None, until, project);
-        let actual = simulate_cursor_frames_checked(&events(), &spring, 120.0, 5000,
+        let (actual, _) = simulate_cursor_frames_checked(&events(), &spring, 120.0, 5000,
             &None, &settings, 0, 120.0, None, None, None, None, until, Some(&check), false, project).unwrap();
         assert_eq!(actual, expected);
     }
@@ -83,7 +83,7 @@ fn deferred_visibility_preserves_motion_and_trails_after_global_fade() {
     let calls = Cell::new(0);
     let typing = |time| { calls.set(calls.get() + 1); (200.0..800.0).contains(&time) };
     let run = |defer| simulate_cursor_frames_checked(&events(), &spring, 120.0, 2000,
-        &None, &settings, 0, 120.0, None, Some(&typing), None, None, None, None, defer, Clone::clone).unwrap();
+        &None, &settings, 0, 120.0, None, Some(&typing), None, None, None, None, defer, Clone::clone).unwrap().0;
     let expected = run(false);
     assert!(calls.get() > 0);
     calls.set(0);

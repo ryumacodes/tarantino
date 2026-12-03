@@ -1,3 +1,4 @@
+import { rippleShader } from './ripple.glsl';
 import {temporalCoverageShader} from './temporalCoverage.glsl';
 import {cursorSegmentsShader} from './cursorSegments.glsl';
 import {mipBlurShader} from './mipBlur.glsl';
@@ -13,6 +14,7 @@ uniform vec4 uCursorShutterStart,uCursorShutterNow;
 uniform vec4 uCursorClipBefore,uCursorClipNow;
 uniform float uCursorX;          // screen UV (0-1)
 uniform float uCursorY;          // screen UV (0-1)
+uniform float uCursorPressAmount;
 uniform float uCursorScale;      // visual scale multiplier
 uniform sampler2D uCursorTile;
 uniform vec4 uCursorImageRect;
@@ -32,28 +34,23 @@ uniform float uCursorColorB;
 uniform float uHighlightColorR;
 uniform float uHighlightColorG;
 uniform float uHighlightColorB;
-uniform float uRippleColorR;
-uniform float uRippleColorG;
-uniform float uRippleColorB;
 
 // Shadow
 uniform float uShadowIntensity; // 0-100
 
-// Ripple effect
-uniform float uRippleProgress;  // 0=inactive, 0-1=active
-uniform float uRippleX;         // screen UV
-uniform float uRippleY;
 
 // Circle highlight
-uniform float uCircleHlProgress; // 0=inactive, 0-1=active
-uniform float uCircleHlX;        // screen UV
-uniform float uCircleHlY;
+uniform float uCircleVideoWidth;
+uniform vec2 uCircleTexelsPerPixel;
+uniform int uCircleCount;
+uniform vec3 uCircles[3]; // progress, screen U, screen V
 
 // Trail
 uniform float uTrailEnabled;
 uniform float uTrailCount;       // 0-30
 uniform float uTrailOpacity;     // 0-1
-uniform vec4 uTrailPoints[30];   // (x, y, alpha, size) in screen UV
+uniform vec4 uTrailBounds;       // min/max trail centers in screen UV
+uniform vec2 uTrailPoints[30];   // xy in screen UV
 
 // Resolution for pixel-space math
 uniform float uResolutionX;
@@ -137,6 +134,13 @@ vec4 temporalCursorBody(vec2 pixel) {
   return vec4(sqrt(max(accumulated.rgb/accumulated.a,vec3(0.0))),accumulated.a);
 }
 
+uniform float uRippleReads;
+uniform vec4 uRippleBounds;
+uniform bool uFootageRipple;
+uniform sampler2D uRippleMask;
+uniform int uRippleMaskChannel;
+${rippleShader}
+
 void mainImage(const in vec4 inputColor, const in vec2 uv, out vec4 outputColor) {
   // Convert UV to pixel coordinates
   // Match native integer top-left sample locations in the Y-up scene.
@@ -156,35 +160,24 @@ void mainImage(const in vec4 inputColor, const in vec2 uv, out vec4 outputColor)
 
   vec2 cursorPixel = vec2(uCursorX, uCursorY) * vec2(uResolutionX, uResolutionY);
 
-  float s = uCursorScale;
+  float s = uCursorScale * (1.0 - uCursorPressAmount);
 
   // Early exit: bounding box check — skip all cursor math if pixel is far from cursor
-  // Max radius covers ripple (48*s + some margin) and trail spread
   float maxRadius = max(60.0,cursorBodyRadius()) * s + 1.5 + 3.0*uCursorFadeBlur;
 
-  // Also check distance to ripple and circle highlight centers
-  vec2 ripplePixel = vec2(uRippleX, uRippleY) * vec2(uResolutionX, uResolutionY);
-  vec2 circleHlPixel = vec2(uCircleHlX, uCircleHlY) * vec2(uResolutionX, uResolutionY);
-
   float distToCursor = length(pixel - cursorPixel);
-  float distToRipple = length(pixel - ripplePixel);
-  float distToCircleHl = length(pixel - circleHlPixel);
+  float circleAA = 1.5 * max(1.0, max(uCircleTexelsPerPixel.x, uCircleTexelsPerPixel.y));
 
-  // Check if any trail point is close
-  float minTrailDist = 1e10;
-  if (uTrailEnabled > 0.5) {
-    int trailCount = int(uTrailCount);
-    for (int i = 0; i < 30; i++) {
-      if (i >= trailCount) break;
-      vec2 tp = uTrailPoints[i].xy * vec2(uResolutionX, uResolutionY);
-      minTrailDist = min(minTrailDist, length(pixel - tp));
-    }
-  }
+  vec2 trailResolution = vec2(uResolutionX, uResolutionY);
+  float trailReach = 6.0 * uCursorScale + 0.5;
+  bool needsTrail = insideClip && uTrailEnabled > 0.5 && uTrailCount > 1.0
+    && all(greaterThanEqual(pixel, uTrailBounds.xy * trailResolution - trailReach))
+    && all(lessThanEqual(pixel, uTrailBounds.zw * trailResolution + trailReach));
 
   bool needsCursor = insideClip && (uCursorOpacity > 0.01) && (distToCursor < maxRadius);
-  bool needsRipple = insideClip && (uRippleProgress > 0.001 && uRippleProgress < 1.0) && (distToRipple < maxRadius);
-  bool needsCircleHl = insideClip && (uCircleHlProgress > 0.001 && uCircleHlProgress < 1.0) && (distToCircleHl < maxRadius);
-  bool needsTrail = insideClip && (uTrailEnabled > 0.5) && (minTrailDist < 20.0 * s);
+  bool needsRipple = !uFootageRipple && insideClip && uClickEffect > 1.5 && uCircleCount > 0
+    && all(greaterThanEqual(uv, uRippleBounds.xy)) && all(lessThan(uv, uRippleBounds.zw));
+  bool needsCircleHl = insideClip && uClickEffect < 1.5 && uCircleCount > 0;
 
   if (!needsCursor && !needsTemporal && !needsRipple && !needsCircleHl && !needsTrail) {
     outputColor = inputColor;
@@ -192,80 +185,77 @@ void mainImage(const in vec4 inputColor, const in vec2 uv, out vec4 outputColor)
   }
 
   vec4 result = inputColor;
+  if (needsRipple) {
+    float coverage = 1.0;
+    if (uRippleMaskChannel != 0) {
+      vec2 maskUv = (uv - uRippleBounds.xy) / (uRippleBounds.zw - uRippleBounds.xy);
+      vec4 mask = texture2D(uRippleMask, maskUv);
+      coverage = uRippleMaskChannel == 1 ? mask.g : mask.a;
+    }
+    if (coverage > 0.0 && (uRippleMaskChannel != 1 || coverage >= 0.01)) {
+      result = mix(inputColor, sampleRipple(inputColor, uv * vec2(uResolutionX, uResolutionY), uv), coverage);
+    }
+  }
 
   // Determine active cursor color (highlight when clicking)
   vec3 cursorColor = vec3(uCursorColorR, uCursorColorG, uCursorColorB);
   vec3 highlightColor = vec3(uHighlightColorR, uHighlightColorG, uHighlightColorB);
-  vec3 rippleColor = vec3(uRippleColorR, uRippleColorG, uRippleColorB);
 
   // --- 1. Trail ---
   if (needsTrail) {
+    float trailCoverage = 0.0;
     int trailCount = int(uTrailCount);
     for (int i = 0; i < 30; i++) {
       if (i >= trailCount - 1) break; // skip last point (cursor itself)
-      vec4 tp = uTrailPoints[i];
+      vec2 tp = uTrailPoints[i];
       vec2 trailPos = tp.xy * vec2(uResolutionX, uResolutionY);
       float progress = float(i) / float(trailCount);
-      float trailRadius = (2.0 + progress * 4.0) * s;
+      float trailRadius = (2.0 + progress * 4.0) * uCursorScale;
       float trailAlpha = progress * uTrailOpacity * uCursorOpacity;
       float dist = length(pixel - trailPos);
       float mask = 1.0 - smoothstep(trailRadius - 0.5, trailRadius + 0.5, dist);
-      if (mask * trailAlpha > 0.001) {
-        vec4 trailColor = vec4(cursorColor, mask * trailAlpha);
-        result = alphaBlend(result, trailColor);
-      }
+      float coverage = mask * trailAlpha;
+      if (coverage > 0.001) trailCoverage += (1.0 - trailCoverage) * coverage;
     }
-  }
-
-  // --- 2. Ripple effect ---
-  if (needsRipple && uClickEffect > 1.5) { // ripple = 2
-    float p = uRippleProgress;
-    float dist = length(pixel - ripplePixel);
-
-    // Outer ring: radius (8 + p*40) * s
-    float outerRadius = (8.0 + p * 40.0) * s;
-    float ring = abs(dist - outerRadius);
-    float ringAlpha = 1.0 - smoothstep(0.0, 2.5, ring);
-    float fade = (1.0 - p) * 0.6;
-    if (ringAlpha * fade > 0.001) {
-      vec4 rcolor = vec4(rippleColor, ringAlpha * fade);
-      result = alphaBlend(result, rcolor);
-    }
-
-    // Inner fill (first 50%)
-    if (p < 0.5) {
-      float innerRadius = (4.0 + p * 20.0) * s;
-      float innerAlpha = (0.5 - p) * 0.4;
-      float innerMask = 1.0 - smoothstep(innerRadius - 0.5, innerRadius + 0.5, dist);
-      if (innerMask * innerAlpha > 0.001) {
-        vec4 innerColor = vec4(rippleColor, innerMask * innerAlpha);
-        result = alphaBlend(result, innerColor);
-      }
+    if (trailCoverage > 0.0) {
+      // The export blends overlay colors in encoded RGB. The scene buffer is linear.
+      vec3 background = result.rgb;
+      #ifdef CURSOR_PREMULTIPLIED_INPUT
+      background /= max(result.a, 0.00001);
+      #endif
+      vec3 encoded = sRGBTransferOETF(vec4(background, 1.0)).rgb;
+      float retainedAlpha = result.a * (1.0 - trailCoverage);
+      float alpha = retainedAlpha + trailCoverage;
+      encoded = (encoded * retainedAlpha + cursorColor * trailCoverage) / alpha;
+      result = vec4(sRGBTransferEOTF(vec4(encoded, 1.0)).rgb, alpha);
+      #ifdef CURSOR_PREMULTIPLIED_INPUT
+      result.rgb *= alpha;
+      #endif
     }
   }
 
   // --- 3. Circle highlight ---
-  if (needsCircleHl && uClickEffect > 0.5 && uClickEffect < 1.5) { // circle = 1
-    float p = uCircleHlProgress;
-    float dist = length(pixel - circleHlPixel);
-    float radius = 20.0 * s;
-    float alpha = (1.0 - p);
+  if (needsCircleHl) {
+    for (int i = 0; i < 3; i++) {
+      if (i >= uCircleCount) break;
+      vec3 click = uCircles[i];
+      float p = click.x;
+      vec2 center = click.yz * vec2(uResolutionX, uResolutionY);
+      float dist = length((pixel - center) * uCircleTexelsPerPixel);
+      float radius = uCircleVideoWidth * mix(0.002, 0.03, 1.0 - pow(1.0 - p, 3.0));
+      float alpha = smoothstep(0.0, 0.15, p) * (1.0 - smoothstep(0.15, 0.9, p));
 
-    // Fill
-    float fillMask = 1.0 - smoothstep(radius - 0.5, radius + 0.5, dist);
-    float fillAlpha = alpha * 0.24;
-    if (fillMask * fillAlpha > 0.001) {
-      vec4 hlFill = vec4(highlightColor, fillMask * fillAlpha);
-      result = alphaBlend(result, hlFill);
-    }
-
-    // Stroke (2px)
-    float ring = abs(dist - radius);
-    float strokeMask = 1.0 - smoothstep(0.0, 2.0, ring);
-    float strokeAlpha = alpha * 0.8;
-    if (strokeMask * strokeAlpha > 0.001) {
-      vec4 hlStroke = vec4(highlightColor, strokeMask * strokeAlpha);
-      result = alphaBlend(result, hlStroke);
+      if (dist <= radius + circleAA) {
+        float fill = 1.0 - smoothstep(radius - circleAA, radius + circleAA, dist);
+        float halfWidth = 0.0007 * uCircleVideoWidth;
+        float rim = 0.5 * (1.0 - smoothstep(halfWidth, halfWidth + circleAA, abs(dist - radius)));
+        float visibleFill = fill * (1.0 - rim);
+        float coverage = rim + visibleFill;
+        if (coverage > 0.0) {
+          vec3 color = highlightColor * (visibleFill / coverage);
+          result = alphaBlend(result, vec4(color, coverage * 0.6 * alpha));
+        }
+      }
     }
   }
 

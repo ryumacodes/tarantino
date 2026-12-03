@@ -11,6 +11,7 @@ import {
   Maximize2,
   RotateCcw,
   MousePointer,
+  MousePointerClick,
   Scissors,
   Move,
   MoreHorizontal,
@@ -30,7 +31,7 @@ interface TimelineHeaderProps {
   onZoomOut: () => void;
   onFitTimeline: () => void;
   onToggleCollapse?: () => void;
-  onAddZoomBlock: () => void;
+  onAddZoomBlock: (framing: 'manual' | 'automatic') => void;
   onSplitAtPlayhead: () => void;
   onRemovePreviousClip?: () => void;
   isExporting: boolean;
@@ -54,6 +55,8 @@ const TimelineHeader: React.FC<TimelineHeaderProps> = ({
   isExporting,
 }) => {
   const canAddZoom = useEditorStore(state => newSourceZoomRange(state,state.currentTime) !== null);
+  const hasPointerInput = useEditorStore(state => Boolean(state.mouseEvents?.length)
+    && (!state.captureMode || state.captureMode === 'display' || state.captureMode === 'window'));
   const canRemovePreviousClip = useEditorStore(state => removablePreviousClip(state,state.currentTime) !== null);
   return (
     <div className="timeline-header">
@@ -124,12 +127,18 @@ const TimelineHeader: React.FC<TimelineHeaderProps> = ({
         <div className="tool-group">
           <button
             className={`tool-btn ${isExporting ? 'disabled' : ''}`}
-            onClick={() => !isExporting && onAddZoomBlock()}
+            onClick={() => !isExporting && onAddZoomBlock('manual')}
             title={isExporting ? "Disabled during export" : !canAddZoom ? "Select a recorded section with room for a zoom" : "Add Zoom Block"}
             disabled={isExporting || !canAddZoom}
           >
             <Plus size={16} />
           </button>
+          {hasPointerInput && (
+            <button className="tool-btn" title="Add automatic zoom at playhead"
+              disabled={isExporting || !canAddZoom} onClick={() => onAddZoomBlock('automatic')}>
+              <MousePointerClick size={16} />
+            </button>
+          )}
         </div>
 
         {/* Snapping Toggle */}

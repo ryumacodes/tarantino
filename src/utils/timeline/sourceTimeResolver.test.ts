@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import type { TimelineClip, TimelineTrack } from '../../stores/editor/types';
-import { sourceTimeResolver } from './sourceTimeResolver';
-import { editSourceRange, projectSourceRange, zoomResizeAvailability } from './sourceRanges';
+import { sourceTimeResolver, zoomEditSourceTime } from './sourceTimeResolver';
+import { newSourceZoomRange, editSourceRange, projectSourceRange, zoomResizeAvailability } from './sourceRanges';
 
 const clip=(id:string,startTime:number,sourceIn:number,sourceOut:number,playbackRate:number):TimelineClip => ({
   id,name:id,type:'video',trackId:'video',startTime,sourceIn,sourceOut,playbackRate,
@@ -65,7 +65,66 @@ it('keeps fractional adjacent clips connected despite source rounding', () => {
   expect(resolver.toSource(boundary+200)).toBeCloseTo(1400.2,9);
   const view = projectSourceRange(edited,500,1500)[0];
   const moved = editSourceRange(view,100,'move',6000,undefined,resolver);
-  expect(moved).toEqual({start_time:600,end_time:1700});
+  expect(moved.start_time).toBeCloseTo(600, 9);
+  expect(moved.end_time).toBeCloseTo(1700, 9);
   const repeated = {...edited,clips:[first,{...next,sourceIn:999.2}]};
   expect(sourceTimeResolver(repeated,1500)!.toPlayback(1400.2)).toBeCloseTo(boundary,9);
+});
+
+it('stops a zoom at a fractional neighbor inside deleted source time', () => {
+  const edited = {...state, duration:14000, clips:[
+    clip('out',0,0,3000.5,1), clip('in',3000.5,7500.25,14000,2),
+  ]};
+  const view = projectSourceRange(edited,1200.75,2500.25)[0];
+  const resolver = sourceTimeResolver(edited,view.startTime)!;
+  const limits = {start:150.25,end:5552.5};
+  expect(editSourceRange(view,1000,'move',14000,limits,resolver))
+    .toEqual({start_time:1701,end_time:5552.5});
+  expect(editSourceRange(view,1000,'end',14000,limits,resolver))
+    .toEqual({start_time:1200.75,end_time:5552.5});
+  expect(editSourceRange(view,0.375,'move',14000,limits,resolver))
+    .toEqual({start_time:1201.125,end_time:2500.625});
+});
+
+it.each([75,100])('retains the incoming source endpoint when a %s ms zoom cannot shrink', length => {
+  const edited = {...state, duration:14000, clips:[
+    clip('out',0,0,3000.5,1), clip('in',3000.5,7500.25,14000,2),
+  ]};
+  const end = 7500.25 + 2 * length;
+  const view = projectSourceRange(edited,7500.25,end)[0];
+  const resolver = sourceTimeResolver(edited,view.startTime)!;
+  expect(editSourceRange(view,0.125,'start',14000,undefined,resolver))
+    .toEqual({start_time:7500.25,end_time:end});
+  expect(editSourceRange(view,-0.125,'start',14000,undefined,resolver))
+    .toEqual({start_time:3000.375,end_time:end});
+});
+
+it('refreshes cut mappings after clip and track edits and keeps earlier drag mappings stable', () => {
+  const initial = sourceTimeResolver(state, 1000)!;
+  const trimmed = { ...state, clips: state.clips.map(c =>
+    c.id === 'fast' ? { ...c, sourceIn: 2400, sourceOut: 4400 } : c) };
+  const updated = sourceTimeResolver(trimmed, 1000)!;
+  expect(updated.toSource(1100)).toBe(2600);
+  expect(initial.toSource(1100)).toBe(2200);
+  expect(sourceTimeResolver({ ...trimmed, tracks: [{ ...track, visible: false }] }, 1000)).toBeNull();
+  expect(sourceTimeResolver(trimmed, 6000)).toBeNull();
+  expect(sourceTimeResolver(trimmed, 1000)!.toSource(1100)).toBe(2600);
+});
+
+it.each([24, 30, 60, 120])('keeps zoom edits on the outgoing endpoint at equivalent %i fps cuts', fps => {
+  const tick = 386;
+  const cut = tick * 1000 / fps;
+  const alternate = tick / fps * 1000;
+  expect(alternate).not.toBe(cut);
+  const edited = { ...state, duration: 60000, clips: [
+    clip('first', 0, 0, cut, 1), clip('next', cut, 25000, 35000, 2),
+  ] };
+  const resolver = sourceTimeResolver(edited, cut)!;
+  for (const time of [cut, alternate]) {
+    expect(zoomEditSourceTime(edited, time)).toBe(cut);
+    expect(resolver.toSource(time)).toBe(cut);
+    expect(newSourceZoomRange(edited, time)?.start_time).toBe(cut);
+  }
+  expect(zoomEditSourceTime(edited, cut + 0.001)).toBeCloseTo(25000.002, 8);
+  expect(zoomEditSourceTime(edited, cut - 0.001)).toBeCloseTo(cut - 0.001, 8);
 });

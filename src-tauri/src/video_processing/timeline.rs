@@ -39,6 +39,20 @@ pub struct EditSegment {
     pub hide_cursor: bool,
     pub disable_cursor_smoothing: bool,
 }
+impl EditSegment {
+    pub(crate) fn continues_visible_source_from(&self, previous: &Self) -> bool {
+        previous.output_end_ms == self.output_start_ms
+            && previous.source_end_ms.zip(self.source_start_ms)
+                .is_some_and(|(end, start)| (end - start).abs() < 1e-7)
+            && previous.source_file_path == self.source_file_path
+            && previous.hide_cursor == self.hide_cursor
+    }
+
+    pub(crate) fn continues_cursor_from(&self, previous: &Self) -> bool {
+        self.continues_visible_source_from(previous) && previous.disable_cursor_smoothing == self.disable_cursor_smoothing
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct EditTimeline {
     pub segments: Vec<EditSegment>,

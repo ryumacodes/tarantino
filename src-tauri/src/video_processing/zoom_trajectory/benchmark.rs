@@ -119,28 +119,52 @@ async fn recorded_camera_command_profile() {
     let artifacts = RecordingArtifacts::new(&input);
     let raw = std::fs::read(artifacts.mouse()).unwrap();
     let metadata: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-    let analysis: serde_json::Value = serde_json::from_slice(&std::fs::read(artifacts.auto_zoom()).unwrap()).unwrap();
-    let blocks: Vec<_> = analysis["zoom_blocks"].as_array().unwrap().iter().map(|block| {
-        let mut mapped = block.clone();
-        let fields = mapped.as_object_mut().unwrap();
-        for (from, to) in [("start_time", "start_time_ms"), ("end_time", "end_time_ms"), ("zoom_factor", "zoom_level")] {
-            let value = fields.remove(from).unwrap();
-            fields.insert(to.into(), value);
-        }
-        mapped
-    }).collect();
-    assert!(!blocks.is_empty(), "profile requires recorded zoom blocks");
-    let settings: crate::video_processing::ExportSettings = serde_json::from_value(serde_json::json!({
-        "source_width":info.width, "source_height":info.height,
-        "resolution":{"width":info.width,"height":info.height},
-        "capture_mode":metadata["capture_mode"].as_str().unwrap_or("display"),
-        "zoom_blocks":blocks, "screen_motion_style":"focused",
-        "zoom_spring_tension":250, "zoom_spring_friction":40, "zoom_spring_mass":2.25
-    })).unwrap();
+    let settings: crate::video_processing::ExportSettings =
+        if let Some(path) = std::env::var_os("TARANTINO_PROFILE_CAMERA_SETTINGS") {
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+        } else {
+            let analysis: serde_json::Value = serde_json::from_slice(&std::fs::read(artifacts.auto_zoom()).unwrap()).unwrap();
+            let blocks: Vec<_> = analysis["zoom_blocks"].as_array().unwrap().iter().map(|block| {
+                let mut mapped = block.clone();
+                let fields = mapped.as_object_mut().unwrap();
+                for (from, to) in [("start_time", "start_time_ms"), ("end_time", "end_time_ms"), ("zoom_factor", "zoom_level")] {
+                    let value = fields.remove(from).unwrap();
+                    fields.insert(to.into(), value);
+                }
+                mapped
+            }).collect();
+            assert!(!blocks.is_empty(), "profile requires recorded zoom blocks");
+            serde_json::from_value(serde_json::json!({
+                "source_width":info.width, "source_height":info.height,
+                "resolution":{"width":info.width,"height":info.height},
+                "capture_mode":metadata["capture_mode"].as_str().unwrap_or("display"),
+                "zoom_blocks":blocks, "screen_motion_style":"focused",
+                "zoom_spring_tension":250, "zoom_spring_friction":40, "zoom_spring_mass":2.25
+            })).unwrap()
+        };
     let reference = compute_zoom_trajectory(input.clone(), info.duration_ms, settings.clone()).await.unwrap();
     assert_eq!(reference.len(), (info.duration_ms as f64 * 0.12).ceil() as usize);
     assert!(reference.iter().flatten().all(|value| value.is_finite()));
     assert!(reference.iter().any(|frame| frame[0] > 1.1));
+    use tauri::ipc::{IpcResponse, InvokeResponseBody};
+    let packed = crate::commands::motion::read_zoom_preview(input.clone(), info.duration_ms, settings.clone())
+        .await.unwrap().body().unwrap();
+    let InvokeResponseBody::Raw(bytes) = packed else { panic!("expected binary camera preview") };
+    assert_eq!(bytes.as_slice(), bytemuck::cast_slice::<_, u8>(&reference));
+    let mut disabled = settings.clone();
+    for block in disabled.zoom_blocks.iter_mut().flatten() { block.is_disabled = true; }
+    let start = Instant::now();
+    let full = compute_zoom_trajectory(input.clone(), info.duration_ms, disabled.clone()).await.unwrap();
+    let full_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let start = Instant::now();
+    let response = crate::commands::motion::read_zoom_preview(input.clone(), info.duration_ms, disabled)
+        .await.unwrap().body().unwrap();
+    let packed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let InvokeResponseBody::Raw(bytes) = response else { panic!("expected binary camera preview") };
+    assert!(full.iter().all(|frame| bytemuck::bytes_of(frame) == bytes));
+    println!("STATIC_PREVIEW frames={} bytes={} full_ms={full_ms:.3} packed_ms={packed_ms:.3}", full.len(), bytes.len());
+
+
     if let Ok(output) = std::env::var("TARANTINO_PROFILE_CAMERA_OUTPUT") {
         std::fs::write(output, serde_json::to_vec(&serde_json::json!({
             "source_width":info.width,"source_height":info.height,
@@ -162,7 +186,7 @@ async fn recorded_camera_command_profile() {
     println!("RECORDED_CAMERA_PROFILE {}", serde_json::json!({
         "build":if cfg!(debug_assertions){"debug"}else{"release"},
         "source":std::path::Path::new(&input).file_name().unwrap().to_string_lossy(),
-        "duration_ms":info.duration_ms,"frames":reference.len(),"blocks":blocks.len(),
+        "duration_ms":info.duration_ms,"frames":reference.len(),"blocks":settings.zoom_blocks.as_deref().unwrap_or_default().len(),
         "raw_events":metadata["mouse_events"].as_array().map(Vec::len),"warmups":1,"runs":runs
     }));
 }

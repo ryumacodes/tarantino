@@ -3,43 +3,45 @@ interface SeekUpdates {
   restart: () => Promise<void>;
 }
 
-export async function loadCursorPreview(
+export async function loadCursorPreview<T>(
   duration: number,
   currentTime: () => number,
-  compute: (until?: number) => Promise<string>,
-  publish: (result: string, complete: boolean) => void,
+  compute: (until?: number) => Promise<T>,
+  publish: (result: T, complete: boolean) => void,
   cancelled: () => boolean,
   seeks?: SeekUpdates,
 ): Promise<void> {
   let coveredEnd = 0;
+  const prefixEnd = () => Math.ceil(Math.max(0, currentTime()) + 5000);
+  let end = prefixEnd();
   while (!cancelled()) {
-    let previewEnd = Math.ceil(Math.max(0, currentTime()) + 5000);
-    while (previewEnd < duration) {
-      const opening = await compute(previewEnd);
-      if (cancelled()) return;
-      publish(opening, false);
-      coveredEnd = previewEnd;
-      const playhead = currentTime();
-      if (playhead < previewEnd) break;
-      previewEnd = Math.ceil(playhead + 5000);
-    }
+    const partial = end < duration;
     let restart: Promise<{error: unknown} | null> | undefined;
     const unsubscribe = seeks?.subscribe(() => {
       const time = currentTime();
-      if (!restart && !cancelled() && time >= coveredEnd && time + 5000 < duration) {
+      // A short backward scrub can use the prefix already in flight.
+      const earlierPrefix = partial ? prefixEnd() + 5000 <= end : prefixEnd() < duration;
+      if (!restart && !cancelled() && time >= coveredEnd && earlierPrefix) {
         restart = seeks.restart().then(() => null, error => ({error}));
       }
     });
     try {
-      const full = await compute();
-      if (!restart && !cancelled()) publish(full, true);
+      const result = await compute(partial ? end : undefined);
+      if (!restart && !cancelled()) {
+        publish(result, !partial);
+        if (!partial) return;
+        coveredEnd = end;
+        end = currentTime() >= coveredEnd ? prefixEnd() : duration;
+      }
     } catch (error) {
       if (!restart) throw error;
     } finally {
       unsubscribe?.();
     }
-    if (!restart) return;
-    const failure = await restart;
-    if (failure) throw failure.error;
+    if (restart) {
+      const failure = await restart;
+      if (failure) throw failure.error;
+      end = currentTime() < coveredEnd ? duration : prefixEnd();
+    }
   }
 }

@@ -1,6 +1,6 @@
 use crate::video_processing::{export, ExportSettings,
     gpu_compositor::build_gpu_config_with_webcam,
-    loupe::{camera_opacity::CameraOpacity,camera_opacity_prepare::prepare_camera_opacity},
+    loupe::{camera_opacity::CameraOpacity,camera_opacity_prepare::{has_active_lens, prepare_camera_opacity}},
     visual_effects::get_webcam_info,zoom_trajectory::ZoomFrameState};
 
 /// Return export's fixed-rate camera fade samples; no UI-frame integration.
@@ -13,7 +13,10 @@ pub async fn compute_camera_opacity(
     }
     let webcam=get_webcam_info(std::path::Path::new(&input_path));
     if webcam.is_none() {return Ok(Vec::new());}
-    let motion=super::motion::compute_zoom_trajectory(input_path.clone(),duration_ms,settings.clone()).await?;
+    let has_lens = has_active_lens(settings.zoom_blocks.as_deref().unwrap_or_default());
+    let motion = if has_lens {
+        super::motion::compute_zoom_trajectory(input_path.clone(), duration_ms, settings.clone()).await?
+    } else { Vec::new() };
     tauri::async_runtime::spawn_blocking(move || {
         let source=(settings.source_width.unwrap_or(1920),settings.source_height.unwrap_or(1080));
         let crop=settings.source_crop.map(|c|c.geometry(source.0,source.1)).transpose()?;
@@ -22,13 +25,14 @@ pub async fn compute_camera_opacity(
         if let Some(crop) = crop { crop.apply_window_dimensions(&mut layout); }
         let mut config=build_gpu_config_with_webcam(&layout,&webcam,Some(source.0),Some(source.1));
         config.apply_source_geometry(&layout,cropped);
-        let mouse=export::resolve_mouse_events_path(std::path::Path::new(&input_path));
-        let activity=export::load_camera_activity(&mouse,std::path::Path::new(&input_path),
-            source,&settings,duration_ms)?;
+        let path = std::path::Path::new(&input_path);
+        let blocks = settings.zoom_blocks.as_deref().unwrap_or_default();
+        let activity = export::camera_activity_for_blocks(path, source, &settings, duration_ms,
+            blocks.iter().filter(|block| block.loupe.is_some()))?;
         let camera:Vec<_>=motion.into_iter().map(ZoomFrameState::from_sample).collect();
-        let timeline=prepare_camera_opacity(settings.zoom_blocks.as_deref().unwrap_or(&[]),&[],source,
+        let timeline=prepare_camera_opacity(blocks,&[],source,
             duration_ms,export::get_zoom_spring_config(&settings),&settings,&config,&camera,Some(&activity))?;
-        Ok::<_,anyhow::Error>((0..(duration_ms as f64*120.0/1000.0).ceil() as usize).map(|index|timeline.sample(index as f64*1000.0/120.0)).collect())
+        Ok::<_,anyhow::Error>(timeline.into_frames())
     }).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())
 }
 
@@ -99,6 +103,13 @@ mod tests {
         assert_eq!(motion[359].stage,0.0);
         assert!(motion[359].rect.unwrap()[2]<settled[2],"hidden camera should shrink");
         assert!(motion.iter().all(|frame|frame.lens_content==1.0));
+        settings.zoom_blocks = Some(serde_json::from_value(serde_json::json!([
+            {"start_time_ms":300,"end_time_ms":1000,"zoom_level":2,"center_x":0.8,"center_y":0.3},
+            {"start_time_ms":500,"end_time_ms":1800,"zoom_level":2,"center_x":0.3,"center_y":0.4,"is_disabled":true,
+             "loupe":{"radius":0.25,"glass":false,"bevel":0,"chromatic_aberration":0,"shadow_alpha":0}}
+        ])).unwrap());
+        let without_lens = compute_camera_opacity(path.clone(), 3000, settings.clone()).await.unwrap();
+        assert_eq!(without_lens, motion);
         settings.webcam_enabled=Some(false);
         assert!(compute_camera_opacity(path,3000,settings).await.unwrap().is_empty());
         std::fs::remove_dir_all(root).unwrap();

@@ -2,10 +2,11 @@ import type {PreviewCameraPose} from './previewCamera';
 import {windowShutter,type WindowRect} from './windowShutter';
 
 export interface PreviewCameraMotion {
-  frames?:readonly import('./zoomTrajectory').CameraFrame[];
+  frames?:import('./zoomTrajectory').CameraFrames;
   now:PreviewCameraPose;before:PreviewCameraPose;
   beforeSourceTime:number|null;beforeCursorHidden:boolean;
   fps:number;continuous:boolean;timelineTime:number;revision:number;
+  cameraBlurScale?:number;
 }
 export interface CursorProjection {
   width:number;height:number;viewportWidth:number;viewportHeight:number;
@@ -13,7 +14,7 @@ export interface CursorProjection {
 }
 
 /** Cursor coordinates are top-left stage pixels, matching native export. */
-export function projectCursorPose(frame:readonly number[],camera:PreviewCameraPose,layout:CursorProjection):WindowRect {
+export function projectCursorPose(frame:ArrayLike<number>,camera:PreviewCameraPose,layout:CursorProjection):WindowRect {
   return [
     layout.width/2+((frame[0]-.5)*layout.planeWidth*camera.scale+camera.offsetX)*layout.width/layout.viewportWidth,
     layout.height/2-((.5-frame[1])*layout.planeHeight*(camera.scaleY??camera.scale)+camera.offsetY)*layout.height/layout.viewportHeight,
@@ -21,7 +22,7 @@ export function projectCursorPose(frame:readonly number[],camera:PreviewCameraPo
   ];
 }
 
-export function cursorShutter(frame:readonly number[],previous:readonly number[],camera:PreviewCameraMotion,
+export function cursorShutter(frame:ArrayLike<number>,previous:ArrayLike<number>,camera:PreviewCameraMotion,
   layout:CursorProjection,pan:number,zoom:number,enabled:boolean,cursorIntensity:number) {
   const now=projectCursorPose(frame,camera.now,layout),old=projectCursorPose(previous,camera.before,layout);
   const before:WindowRect=[...now];
@@ -37,7 +38,7 @@ export function cursorShutter(frame:readonly number[],previous:readonly number[]
     layout.planeWidth*layout.width/layout.viewportWidth,layout.planeHeight*layout.height/layout.viewportHeight];
   const clips=windowShutter(camera.now,camera.before,{width:layout.width,height:layout.height,
     planeWidth:layout.planeWidth,planeHeight:layout.planeHeight,pixelsPerUnit:layout.width/layout.viewportWidth},
-    {continuous:active,samplesPerSecond:camera.fps,rate:1,pan,zoom});
+    {continuous:active,samplesPerSecond:camera.fps,rate:camera.cameraBlurScale??1,pan,zoom});
   return {before,now,active,clipBefore:layout.windowMode?clips.before:fixed,clipNow:layout.windowMode?clips.now:fixed};
 }
 

@@ -219,6 +219,8 @@ pub async fn open_project_library(app: tauri::AppHandle) -> Result<(), String> {
         editor.unminimize().map_err(|e| e.to_string())?;
         editor.show().map_err(|e| e.to_string())?;
         editor.set_focus().map_err(|e| e.to_string())?;
+        #[cfg(target_os = "macos")]
+        editor.as_ref().set_focus().map_err(|e| e.to_string())?;
         return editor
             .emit("project-library-open", ())
             .map_err(|e| e.to_string());
@@ -236,6 +238,8 @@ pub async fn open_project_library(app: tauri::AppHandle) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     editor.show().map_err(|e| e.to_string())?;
     editor.set_focus().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    editor.as_ref().set_focus().map_err(|e| e.to_string())?;
     if let Some(bar) = app.get_webview_window("capture-bar") {
         let _ = bar.hide();
     }

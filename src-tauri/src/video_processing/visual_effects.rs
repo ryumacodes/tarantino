@@ -9,10 +9,27 @@ use std::path::{Path, PathBuf};
 
 use super::types::{CursorSettings, ExportSettings};
 
-pub(crate) fn content_inset(width:u32,height:u32,padding:f64)->u32 {
+pub(crate) fn content_inset(width:u32,height:u32,padding:f64)->f64 {
     let ratio=if padding.is_finite() {padding.max(0.0)/100.0} else {0.0};
     let shorter=width.min(height) as f64;
-    ((shorter-shorter/(1.0+2.0*ratio))/2.0).floor() as u32
+    (shorter-shorter/(1.0+2.0*ratio))/2.0
+}
+
+/// Size of the visible footage in the padded stage, in continuous output coordinates.
+pub(crate) fn footage_size(settings: &ExportSettings, source: (f64, f64), content: (f64, f64)) -> (f64, f64) {
+    let desktop = settings.capture_mode.as_deref() == Some("window")
+        && settings.visual_settings.as_ref().and_then(|v| v.window_layout_mode.as_deref()) == Some("desktop");
+    let (host, footage) = match (desktop, settings.screen_width, settings.screen_height,
+        settings.window_width, settings.window_height) {
+        (true, Some(w), Some(h), Some(ww), Some(wh)) if w > 0 && h > 0 && ww > 0 && wh > 0 =>
+            ((f64::from(w), f64::from(h)), (f64::from(ww), f64::from(wh))),
+        _ => (source, source),
+    };
+    if host.0 <= 0.0 || host.1 <= 0.0 {
+        return content;
+    }
+    let scale = (content.0 / host.0).min(content.1 / host.1);
+    ((footage.0 * scale).min(content.0), (footage.1 * scale).min(content.1))
 }
 
 /// Get output dimensions based on settings
@@ -54,6 +71,7 @@ pub fn get_cursor_config(settings: &ExportSettings) -> CursorSettings {
             always_use_pointer: Some(false),
             color: Some("#ffffff".to_string()),
             highlight_color: Some("#ff6b6b".to_string()),
+            ripple_size: None,
             ripple_color: Some("#64b4ff".to_string()),
             shadow_intensity: Some(30.0),
             trail_enabled: Some(false),
@@ -137,32 +155,22 @@ pub fn determine_output_path(settings: &ExportSettings, input_path: &Path) -> Re
 /// Get webcam info — looks for {recording}.webcam.mp4 alongside the video.
 /// Falls back to old sidecar/webcam.webm format for compatibility.
 pub fn get_webcam_info(input_path: &Path) -> Option<(PathBuf, f64, f64, f64, String)> {
-    let dir = input_path.parent()?;
-    let stem = input_path.file_stem()?.to_str()?;
-
-    // Strip processed_ prefix to find the original webcam file
-    let base_stem = if stem.starts_with("processed_") {
-        &stem["processed_".len()..]
-    } else {
-        stem
-    };
-
-    // New format: {base}.webcam.mp4 alongside the video
-    let webcam_mp4 = dir.join(format!("{}.webcam.mp4", base_stem));
+    let camera = crate::recording::artifacts::RecordingArtifacts::new(input_path).project_camera();
+    let webcam_mp4 = camera.webcam_mp4();
     if webcam_mp4.exists() {
         // Use default position/size — editor settings are applied via GPU config
         println!("Found webcam overlay: {}", webcam_mp4.display());
         return Some((webcam_mp4, 0.85, 0.85, 0.15, "circle".to_string()));
     }
 
-    let webcam_webm = dir.join(format!("{}.webcam.webm", base_stem));
+    let webcam_webm = camera.webcam_webm();
     if webcam_webm.exists() {
         println!("Found webcam overlay: {}", webcam_webm.display());
         return Some((webcam_webm, 0.85, 0.85, 0.15, "circle".to_string()));
     }
 
     // Legacy: sidecar folder format
-    let sidecar_folder = dir.join(format!("{}.sidecar", base_stem));
+    let sidecar_folder = camera.legacy_webcam_dir();
     let webcam_webm = sidecar_folder.join("webcam.webm");
     if webcam_webm.exists() {
         let webcam_metadata_path = sidecar_folder.join("webcam.json");
@@ -175,6 +183,7 @@ pub fn get_webcam_info(input_path: &Path) -> Option<(PathBuf, f64, f64, f64, Str
                 return Some((webcam_webm, pos_x, pos_y, size, shape));
             }
         }
+        return Some((webcam_webm, 0.86, 0.14, 0.12, "circle".to_string()));
     }
 
     None

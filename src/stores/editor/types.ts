@@ -155,6 +155,7 @@ export interface VisualSettings {
   // Cursor Customization
   cursorColor: string; // Main cursor color (default white)
   cursorHighlightColor: string; // Color for click highlights
+  rippleSize: number; // Initial wave radius as a fraction of the recording width
   cursorRippleColor: string; // Color for the ripple effect
   cursorShadowIntensity: number; // Shadow intensity 0-100
   cursorTrailEnabled: boolean; // Enable cursor trail effect
@@ -167,6 +168,7 @@ export interface VisualSettings {
   followHover?: boolean;
   alwaysUsePointer: boolean; // Don't change cursor style even when selecting text
   hideCursor: boolean; // Completely hide cursor
+  loopDurationMs: number;
   loopCursorPosition: boolean; // Return cursor to start position at video end
 
   // Click Effects
@@ -394,8 +396,11 @@ export interface EditorActions {
   canRedo: boolean;
   // Zoom actions
   loadZoomData: (filePath: string) => Promise<void>;
-  regenerateZooms: () => Promise<boolean>;
+  regenerateZooms: (mode?: 'rebuild' | 'restoreDefaults') => Promise<boolean>;
   updateZoomBlock: (blockId: string, updates: Partial<ZoomBlock>) => void;
+  removeAllZoomRanges: () => void;
+  setAllZoomsDisabled: (disabled: boolean) => void;
+  duplicateZoomBlock: (blockId: string) => void;
   deleteZoomBlock: (blockId: string) => void;
   addZoomBlock: (block: ZoomBlock) => void;
   splitZoomBlockAtTime: (blockId: string, time: number) => void;

@@ -62,7 +62,7 @@ const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
   }, []);
 
   const tabs = [
-    { id: 'zoom', name: 'Zoom', icon: Target, description: 'Click-based zoom effects' },
+    { id: 'zoom', name: 'Zoom', icon: Target, description: 'Automatic and manual framing' },
     { id: 'clips', name: 'Clips', icon: Film, description: 'Clip speed & timing' },
     { id: 'background', name: 'Background', icon: Monitor, description: 'Canvas and export' },
     { id: 'cursor', name: 'Cursor', icon: MousePointer, description: 'Cursor style & behavior' },

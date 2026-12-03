@@ -8,6 +8,8 @@ pub struct EditedCursorRequest {
     pub clips:Vec<EditClip>,
     pub trim_start:u64,
     pub trim_end:u64,
+    pub timeline_start_ms:Option<f64>,
+    pub timeline_end_ms:Option<f64>,
 }
 
 pub(super) fn prepare(request:&EditedCursorRequest,events:&[CursorEvent],physical:&[MotionPoint],
@@ -19,7 +21,8 @@ pub(super) fn prepare_with_input(request:&EditedCursorRequest,events:&[CursorEve
     settings:&CursorSettings,spring:&SpringConfig,duration:u64,fps:u32,activity:Option<&crate::cursor_renderer::typing_activity::TypingActivity>,
     input:Option<(&std::path::Path,(u32,u32),Option<crate::video_processing::source_crop::SourceCrop>,&serde_json::Value)>,until_ms:Option<u64>,check:Option<&dyn Fn()->anyhow::Result<()>>)->Result<Option<String>,String> {
     let export:ExportSettings=serde_json::from_value(serde_json::json!({
-        "timeline_clips":request.clips,"trim_start":request.trim_start,"trim_end":request.trim_end,"cursor_settings":settings
+        "timeline_clips":request.clips,"trim_start":request.trim_start,"trim_end":request.trim_end,
+        "timeline_start_ms":request.timeline_start_ms,"timeline_end_ms":request.timeline_end_ms,"cursor_settings":settings
     })).map_err(|error|error.to_string())?;
     let plan=crate::video_processing::export::timeline_support::resolve_plan(&export,
         std::path::Path::new(&request.recording_path),duration).map_err(|error|error.to_string())?;
@@ -31,15 +34,22 @@ pub(super) fn prepare_with_input(request:&EditedCursorRequest,events:&[CursorEve
         && planned.as_ref().and_then(|path| path.rotation_keys()).is_none() {
         physical()
     } else { Vec::new() };
-    let frames=crate::cursor_renderer::edited_simulation::simulate_with_planned_path_checked(events,&physical,&plan,&request.recording_path,
+    let (frames, presses)=crate::cursor_renderer::edited_simulation::simulate_with_planned_path_checked(events,&physical,&plan,&request.recording_path,
         spring,settings,&None,fps as f64,activity,planned.as_ref(),60.0,until_ms,check).map_err(|error|error.to_string())?;
     let response = EditedTrajectory {
         frames: &frames,
-        origin_ms: request.trim_start,
+        origin_ms: request.timeline_start_ms.unwrap_or(request.trim_start as f64),
         output_time: true,
-        segments: plan.segments.iter().map(|segment| [segment.output_start_ms, segment.output_end_ms]).collect(),
+        segments: cursor_spans(&plan),
+        clicks: &presses,
     };
     super::preview_response::serialize(&response, check).map(Some)
+}
+
+fn cursor_spans(plan: &crate::video_processing::timeline::EditTimeline) -> Vec<[f64; 2]> {
+    plan.segments.chunk_by(|previous, next| next.continues_cursor_from(previous))
+        .map(|span| [span[0].output_start_ms, span[span.len() - 1].output_end_ms])
+        .collect()
 }
 
 #[derive(serde::Serialize)]
@@ -47,19 +57,52 @@ pub(super) fn prepare_with_input(request:&EditedCursorRequest,events:&[CursorEve
 struct EditedTrajectory<'a> {
     #[serde(serialize_with = "serialize_frames")]
     frames: &'a [crate::cursor_renderer::CursorFrameState],
-    origin_ms: u64,
+    origin_ms: f64,
     output_time: bool,
     segments: Vec<[f64; 2]>,
+    #[serde(serialize_with = "serialize_clicks")]
+    clicks: &'a [MotionPoint],
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SourceTrajectory<'a> {
+    pub frames: &'a [PreviewRow<f32>],
+    #[serde(serialize_with = "serialize_clicks")]
+    pub clicks: &'a [MotionPoint],
+    pub output_time: bool,
+    pub origin_ms: u64,
+}
+
+fn serialize_clicks<S: serde::Serializer>(clicks: &&[MotionPoint], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(clicks.iter().map(|p| [p.time_ms, p.x, p.y]))
 }
 
 fn serialize_frames<S: serde::Serializer>(
     frames: &&[crate::cursor_renderer::CursorFrameState],
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    serializer.collect_seq(frames.iter().map(|p| {
-        [p.x, p.y, p.opacity, p.is_clicking, p.ripple_progress, p.ripple_x,
-            p.ripple_y, p.rotation, p.fade_blur_radius, p.press_amount].map(f64::from)
-    }))
+    serializer.collect_seq(frames.iter().map(preview_row::<f64>))
+}
+
+pub(super) struct PreviewRow<T> {
+    regular: [T; 10],
+    earlier: Option<Box<[[f32; 3]; 2]>>,
+}
+
+impl<T: serde::Serialize + From<f32> + Copy> serde::Serialize for PreviewRow<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let extra = self.earlier.iter().flat_map(|presses| presses.iter().flatten().copied().map(T::from));
+        serializer.collect_seq(self.regular.iter().copied().chain(extra))
+    }
+}
+
+pub(super) fn preview_row<T: From<f32>>(p: &crate::cursor_renderer::CursorFrameState) -> PreviewRow<T> {
+    PreviewRow {
+        regular: [p.x, p.y, p.opacity, p.is_clicking, p.ripple_progress, p.ripple_x,
+            p.ripple_y, p.rotation, p.fade_blur_radius, p.press_amount].map(T::from),
+        earlier: p.earlier_clicks.clone(),
+    }
 }
 
 #[cfg(test)]
@@ -82,14 +125,71 @@ mod tests {
             "frames": [[frame.x, frame.y, frame.opacity, frame.is_clicking,
                 frame.ripple_progress, frame.ripple_x, frame.ripple_y, frame.rotation,
                 frame.fade_blur_radius, frame.press_amount]],
-            "originMs": 125, "outputTime": true, "segments": [[0.0, 500.5]]
+            "clicks": [], "originMs": 125.5, "outputTime": true, "segments": [[0.0, 500.5]]
         });
         let frames = [frame];
         let response = EditedTrajectory {
-            frames: &frames, origin_ms: 125, output_time: true, segments: vec![[0.0, 500.5]],
+            frames: &frames, origin_ms: 125.5, clicks: &[], output_time: true, segments: vec![[0.0, 500.5]],
         };
         let actual: serde_json::Value = serde_json::from_str(&serde_json::to_string(&response).unwrap()).unwrap();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn fractional_preview_end_keeps_the_last_visible_cursor_sample() {
+        let request = serde_json::from_value(serde_json::json!({
+            "recordingPath":"recording.mp4", "trimStart":0, "trimEnd":2942, "timelineEndMs":2941.5,
+            "clips":[{"id":"v","startTime":0,"duration":2941.5,"sourceIn":0,
+                "sourceOut":2941.5,"playbackRate":1,"trackOrder":0,"muted":false}]
+        })).unwrap();
+        let events = [CursorEvent { timestamp_ms:0, x:0.5, y:0.5, is_click:false, is_release:false }];
+        let settings = serde_json::from_value(serde_json::json!({})).unwrap();
+        let spring = SpringConfig { tension:470.0, friction:70.0, mass:0.0 };
+        let response = prepare(&request,&events,&[],&settings,&spring,2942,120,None).unwrap().unwrap();
+        let data: serde_json::Value = serde_json::from_str(&response).unwrap();
+        let frames = data["frames"].as_array().unwrap();
+        assert_eq!(frames.len(), 353);
+        assert_eq!(frames.last().unwrap()[2], 1.0);
+    }
+
+    #[test]
+    fn audio_edit_preserves_cursor_frames_across_a_continuous_split() {
+        let clip = |start: u64, end: u64, muted: bool| serde_json::json!({
+            "id":start.to_string(),"startTime":start,"duration":end-start,"sourceIn":start*2,
+            "sourceOut":end*2,"playbackRate":2,"trackOrder":0,"muted":muted
+        });
+        let events = (0..=100).map(|i| CursorEvent {
+            timestamp_ms: i * 10, x: i as f64 / 100.0, y: 0.5, is_click: i == 46, is_release: i == 55,
+        }).collect::<Vec<_>>();
+        let render = |clips| {
+            let request = serde_json::from_value(serde_json::json!({
+                "recordingPath":"recording.mp4","trimStart":0,"trimEnd":500,"clips":clips
+            })).unwrap();
+            let settings = serde_json::from_value(serde_json::json!({})).unwrap();
+            let spring = SpringConfig { tension:470.0, friction:70.0, mass:3.0 };
+            let response = prepare(&request,&events,&[],&settings,&spring,1000,120,None).unwrap().unwrap();
+            serde_json::from_str::<serde_json::Value>(&response).unwrap()
+        };
+        let whole = render(vec![clip(0,500,false)]);
+        let split = render(vec![clip(0,253,false),clip(253,500,true)]);
+        assert_eq!(whole["segments"], split["segments"]);
+        assert_eq!(whole["frames"], split["frames"]);
+    }
+
+    #[test]
+    fn cursor_history_crosses_speed_changes_but_resets_at_trims_and_hidden_clips() {
+        let clip = |start: f64, source: f64, duration: f64, rate: f64, hidden: bool| {
+            serde_json::from_value(serde_json::json!({
+                "id":start.to_string(),"startTime":start,"sourceIn":source,"duration":duration,
+                "sourceOut":source+duration*rate,"playbackRate":rate,"muted":false,"hideCursor":hidden,"trackOrder":0,
+            })).unwrap()
+        };
+        let plan = crate::video_processing::timeline::EditTimeline::build(&[
+            clip(0.0,0.0,253.5,1.0,false), clip(253.5,253.5,150.0,2.0,false),
+            clip(403.5,600.0,100.0,1.0,false), clip(503.5,700.0,100.0,1.0,true),
+            clip(603.5,800.0,100.0,1.0,false),
+        ],0.0,703.5).unwrap();
+        assert_eq!(cursor_spans(&plan), [[0.0,403.5],[403.5,503.5],[503.5,603.5],[603.5,703.5]]);
     }
 
     #[test]
@@ -129,14 +229,17 @@ mod tests {
         let data: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         let width = data["display_width"].as_u64().unwrap() as u32;
         let height = data["display_height"].as_u64().unwrap() as u32;
+        let shake_threshold = std::env::var("TARANTINO_CURSOR_PROFILE_SHAKE_THRESHOLD")
+            .ok().map(|value| value.parse::<f64>().expect("numeric shake threshold"));
         let start = std::time::Instant::now();
         let result = super::super::compute_cursor_trajectory(path, duration, 120, width, height,
-            1.0, false, 2000, false, 0, false, None, None, Some(470.0), Some(70.0), Some(3.0),
-            Some(0.0), Some(true), Some(30.0), Some("horizontal".into()), None, None, Some(false), None, None, None)
+            1.0, false, 2000, false, 0, false, shake_threshold, None, Some(470.0), Some(70.0), Some(3.0),
+            Some(0.0), Some(true), Some(30.0), Some("horizontal".into()), None, None, Some(false), None, None, None,None, None)
             .await.unwrap();
         let command_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let frames: Vec<[f64; 10]> = serde_json::from_str(&result).unwrap();
+        let frames: Vec<Vec<f64>> = serde_json::from_str(&result).unwrap();
         assert_eq!(frames.len(), (duration as f64 * 120.0 / 1000.0).ceil() as usize);
+        assert!(frames.iter().all(|row| matches!(row.len(), 10 | 16)));
         assert!(frames.iter().flatten().all(|value| value.is_finite()));
         println!("PREVIEW_PROFILE duration_ms={duration} frames={} bytes={} command_ms={command_ms:.3}",
             frames.len(), result.len());
@@ -157,7 +260,7 @@ mod tests {
         for size in [1.0,5.0] {
             results.push(super::super::compute_cursor_trajectory(path.to_string_lossy().into_owned(),1000,120,100,100,
                 size,false,2000,false,0,false,None,None,Some(470.0),Some(70.0),Some(3.0),Some(0.0),Some(true),Some(30.0),
-                Some("directional".into()),None,None,Some(false),None, None, None).await.unwrap());
+                Some("directional".into()),None,None,Some(false),None, None, None,None, None).await.unwrap());
         }
         assert_eq!(results[0],results[1]);
         let frames:Vec<[f64;10]>=serde_json::from_str(&results[0]).unwrap();
@@ -180,10 +283,10 @@ mod tests {
             ]
         })).unwrap();
         let result=super::super::compute_cursor_trajectory(path.to_string_lossy().into_owned(),1000,120,100,100,
-            1.0,false,2000,false,0,false,None,None,Some(170.0),Some(30.0),Some(0.0),Some(0.0),Some(false),Some(100.0), None,Some(request),None,Some(false), None, None, None).await.unwrap();
+            1.0,false,2000,false,0,false,None,None,Some(170.0),Some(30.0),Some(0.0),Some(0.0),Some(false),Some(100.0), None,Some(request),None,Some(false), None, None, None,None, None).await.unwrap();
         let value:serde_json::Value=serde_json::from_str(&result).unwrap();
         assert_eq!(value["outputTime"],true);
-        assert_eq!(value["originMs"],0);
+        assert_eq!(value["originMs"].as_f64(),Some(0.0));
         let frames=value["frames"].as_array().unwrap();
         assert_eq!(frames.len(),180);
         assert!((frames[15][0].as_f64().unwrap()-0.5).abs()<0.001);
@@ -210,7 +313,7 @@ mod trim_tests {
         let settings=serde_json::from_value(serde_json::json!({"loop_to_start":true,"loop_duration_ms":100})).unwrap();
         let result=prepare(&request,&events,&[],&settings,&SpringConfig{tension:170.0,friction:30.0,mass:0.0},1000,120,None).unwrap().unwrap();
         let result:serde_json::Value=serde_json::from_str(&result).unwrap();
-        assert_eq!(result["originMs"],250);
+        assert_eq!(result["originMs"].as_f64(),Some(250.0));
         let frames=result["frames"].as_array().unwrap();
         assert_eq!(frames.len(),60);
         assert_eq!(frames[0][0].as_f64(),Some(0.25));

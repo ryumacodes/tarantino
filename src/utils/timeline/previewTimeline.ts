@@ -2,6 +2,14 @@ import type { TimelineClip, TimelineTrack } from '../../stores/editor/types';
 export interface TimelineState {
   clips: TimelineClip[]; tracks: TimelineTrack[]; duration: number;
 }
+// Equivalent frame-to-millisecond conversions can differ by a few ulps.
+export function timelineRoundingMs(time: number) {
+  return 4 * Number.EPSILON * Math.max(1, Math.abs(time));
+}
+/** A parked endpoint still draws the final picture of the half-open selection. */
+export function inPreviewRange(time: number, start: number, end: number, extent: number) {
+  return time >= start && (time < end || (time === extent && start < extent && end >= extent));
+}
 export function visibleVideoClips(state: TimelineState) {
   const tracks = state.tracks.filter(t => t.type === 'video' || t.type === 'screen');
   const solo = tracks.some(t => t.solo);
@@ -13,6 +21,7 @@ export function visibleVideoClips(state: TimelineState) {
 }
 interface TimelineSegment {
   start: number; end: number;
+  motionStart: number;
   entry: ReturnType<typeof visibleVideoClips>[number];
 }
 let cachedClips: TimelineClip[] | undefined;
@@ -54,12 +63,27 @@ function timelineIndex(state: TimelineState) {
   const segments: TimelineSegment[] = [];
   for(let i=0;i<events.length;) {
     const time=events[i].time;
-    while(i<events.length && events[i].time===time) {
+    // A clip end is computed by addition, while the next start may be converted
+    // directly from frame ticks. Coalesce rounding noise at their shared cut.
+    const rounding = timelineRoundingMs(time);
+    while(i<events.length && events[i].time-time<=rounding) {
       const event=events[i++]; active[event.index]=event.enter;
       if(event.enter) push(event.index);
     }
     while(heap.length && !active[heap[0]]) pop();
-    if(heap.length && i<events.length) segments.push({start:time,end:events[i].time,entry:entries[heap[0]]});
+    if(heap.length && i<events.length) {
+      const entry=entries[heap[0]];
+      const previous=segments[segments.length-1];
+      const clip=entry.clip;
+      const prior=previous?.entry.clip;
+      // Audio edits and ordinary splits leave the visual shutter continuous.
+      const continues=previous?.end===time && prior && prior.playbackRate===clip.playbackRate
+        && prior.sourceFilePath===clip.sourceFilePath && !!prior.hideCursor===!!clip.hideCursor
+        && !!prior.disableCursorSmoothing===!!clip.disableCursorSmoothing
+        && Math.abs((prior.sourceIn+(time-prior.startTime)*prior.playbackRate)
+          -(clip.sourceIn+(time-clip.startTime)*clip.playbackRate))<1e-7;
+      segments.push({start:time,end:events[i].time,entry,motionStart:continues?previous.motionStart:time});
+    }
   }
   cachedClips=state.clips; cachedTracks=state.tracks;
   cachedIndex={segments,legacy:!state.tracks.some(t => t.type==='video'||t.type==='screen'),
@@ -73,21 +97,32 @@ export function timelineDuration(state: TimelineState): number {
 export function visibleTimelineSegments(state: TimelineState) {
   return timelineIndex(state).segments;
 }
+export function visibleSegmentAt(state: TimelineState, timeMs: number) {
+  const index=timelineIndex(state);
+  // A stopped playhead at the project endpoint holds its final decoded frame.
+  if (timeMs > 0 && timeMs === (index.legacy ? state.duration : index.duration)) timeMs -= 0.001;
+  return segmentAt(index.segments, timeMs);
+}
+export function segmentAt(segments: TimelineSegment[], timeMs: number) {
+  const rounding = timelineRoundingMs(timeMs);
+  let low=0, high=segments.length;
+  while(low<high) {
+    const middle=(low+high)>>1;
+    if(segments[middle].start-timeMs<=rounding) low=middle+1; else high=middle;
+  }
+  const segment=segments[low-1];
+  return segment && timeMs<segment.end ? segment : undefined;
+}
 export function previewSample(state: TimelineState, timeMs: number) {
   const index=timelineIndex(state);
   const duration=index.legacy ? state.duration : index.duration;
-  // A stopped playhead at the project endpoint holds its final decoded frame.
   if (timeMs > 0 && timeMs === duration) timeMs -= 0.001;
-  let low=0, high=index.segments.length;
-  while(low<high) {
-    const middle=(low+high)>>1;
-    if(index.segments[middle].start<=timeMs) low=middle+1; else high=middle;
-  }
-  const segment=index.segments[low-1];
-  const active=segment && timeMs<segment.end ? segment.entry : undefined;
+  const segment=segmentAt(index.segments,timeMs);
+  const active=segment?.entry;
   if (active) {
     const { clip, track } = active;
-    return { sourceTime: clip.sourceIn + (timeMs - clip.startTime) * clip.playbackRate,
+    return { sourceTime: clip.sourceIn + Math.max(0, timeMs - clip.startTime) * clip.playbackRate,
+      sourceOffset: clip.sourceIn - clip.startTime * clip.playbackRate, motionStart: segment.motionStart,
       micVolume: clip.micVolume ?? 1, systemVolume: clip.systemVolume ?? 1,
       hideCursor: clip.hideCursor ?? false, rate: clip.playbackRate, muted: track.muted, clipId: clip.id, sourceFilePath: clip.sourceFilePath };
   }

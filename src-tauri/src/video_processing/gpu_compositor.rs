@@ -20,13 +20,14 @@ mod recorded_cursor;
 mod detail;
 #[cfg(test)]
 mod detail_tests;
+#[cfg(test)]
+mod detail_flow_tests;
 
 use shader::COMPOSITE_SHADER;
 
 /// Per-frame zoom state (re-exported from zoom_trajectory)
 use super::zoom_trajectory::ZoomFrameState;
 pub use config::build_gpu_config_with_webcam;
-pub(crate) use config::input_layout;
 
 /// All visual effect settings needed to configure the GPU pipeline
 #[derive(Debug, Clone)]
@@ -35,23 +36,24 @@ pub struct GpuCompositorConfig {
     pub output_width: u32,
     pub output_height: u32,
     /// Source content dimensions (after padding calculation)
-    pub content_width: u32,
-    pub content_height: u32,
+    pub content_width: f64,
+    pub content_height: f64,
     /// Content placement offset (padding)
-    pub content_offset_x: u32,
-    pub content_offset_y: u32,
+    pub content_offset_x: f64,
+    pub content_offset_y: f64,
     /// Input dimensions (aspect-fit source within content area)
-    pub input_width: u32,
-    pub input_height: u32,
+    pub input_width: f64,
+    pub input_height: f64,
     /// Decoded frame region size, independent of the texture canvas and display.
     pub source_size: [u32; 2],
     pub source_texture_size: Option<[u32; 2]>,
     pub source_origin: [u32; 2],
     /// Logical image rectangle within the source texture, in normalized coordinates.
     pub source_uv: [f32; 4],
+    pub source_crop_width: f32,
     /// Input placement offset within content area (letterbox/pillarbox)
-    pub input_offset_x: u32,
-    pub input_offset_y: u32,
+    pub input_offset_x: f64,
+    pub input_offset_y: f64,
     /// Background color (RGBA, 0.0-1.0)
     pub background_color: [f32; 4],
     /// Background gradient settings
@@ -179,12 +181,6 @@ struct CompositeUniforms {
     // Motion blur
     motion_blur_enabled: f32,
 
-    motion_blur_pan_intensity: f32,
-    motion_blur_zoom_intensity: f32,
-    velocity_x: f32,
-    velocity_y: f32,
-
-    velocity_scale: f32,
     // Webcam
     webcam_opacity: f32,
     webcam_pos_x: f32,
@@ -250,11 +246,14 @@ struct CompositeUniforms {
     lens_camera_opacity: f32,
     webcam_mirrored: f32,
     cursor_fade_blur: f32,
-    lens_camera_pad3: f32,
+    source_crop_width: f32,
     camera_rect: [f32;4],
     cursor_image_rect: [f32;4],
     source_uv: [f32;4],
     window_mask_uv: [f32;4],
+    earlier_clicks: [[f32; 3]; 2],
+    ripple_size: f32,
+    click_padding: f32,
 }
 // The simulator's POD layout is uploaded directly, without a per-frame copy.
 type TrailPointGpu = crate::cursor_renderer::TrailPoint;
@@ -269,6 +268,8 @@ pub struct GpuCompositor {
     source_texture: wgpu::Texture,
     detail_texture: Option<wgpu::Texture>,
     detail_uniforms: wgpu::Buffer,
+    detail_pipeline: Option<detail::DetailPipeline>,
+    camera_blur_suppressed: bool,
     source_pyramid: Option<super::loupe::mip_pyramid::MipPyramid>,
     mask_stage: Option<super::mask_stage::MaskStage>,
     mask_placement: Option<super::mask_composite::MaskPlacement>,
@@ -293,11 +294,13 @@ pub struct GpuCompositor {
     recorded_cursor: Option<recorded_cursor::RecordedCursor>,
     cursor_enabled: bool,
     cursor_size: f32,
+    ripple_size: f32,
     ripple_color: [f32; 3],
     // Cursor visual config (for SDF rendering)
     cursor_style: f32,
     cursor_color: [f32; 3],
     cursor_highlight_color: [f32; 3],
+    highlight_clicks: bool,
     cursor_shadow_intensity: f32,
     click_effect: f32,
     // Webcam texture
@@ -372,9 +375,7 @@ impl GpuCompositor {
             ));
         }
 
-        let (vel_x, vel_y, vel_scale) = motion::velocity(zoom_state,
-            self.prev_zoom_state.as_ref(),self.config.window_mode,self.config.frame_rate);
-        let (shutter_start,shutter_now)=motion::shutter_rect(zoom_state,self.prev_zoom_state.as_ref(),&self.config);
+        let (shutter_start,shutter_now)=self.camera_shutter(zoom_state);
         self.prev_zoom_state = Some(zoom_state.clone());
 
         let (cursor_shutter_start,cursor_shutter_now)=self.cursor_shutter(zoom_state,cursor_state);
@@ -447,11 +448,6 @@ impl GpuCompositor {
             } else {
                 0.0
             },
-            motion_blur_pan_intensity: self.config.motion_blur_pan_intensity,
-            motion_blur_zoom_intensity: self.config.motion_blur_zoom_intensity,
-            velocity_x: vel_x,
-            velocity_y: vel_y,
-            velocity_scale: vel_scale,
             webcam_opacity: if webcam_cfg.is_some() && self.webcam_texture.is_some() {
                 self.webcam_opacity
             } else {
@@ -482,7 +478,11 @@ impl GpuCompositor {
             cursor_opacity: cursor_state.map_or(1.0, |c| c.opacity.clamp(0.0, 1.0)),
             cursor_rotation: cursor_state.map_or(0.0, |c| c.rotation),
             cursor_style: self.cursor_style,
-            is_clicking: cursor_state.map_or(0.0, |c| c.is_clicking),
+            is_clicking: if self.highlight_clicks {
+                cursor_state.map_or(0.0, |c| c.is_clicking)
+            } else {
+                0.0
+            },
             click_effect: self.click_effect,
             cursor_color_r: self.cursor_color[0],
             cursor_color_g: self.cursor_color[1],
@@ -516,11 +516,14 @@ impl GpuCompositor {
             lens_camera_opacity: self.loupe_content.map_or(1.0, |lens| (1.0-lens.presence).clamp(0.0,1.0)),
             webcam_mirrored: if self.config.webcam_mirrored {1.0} else {0.0},
             cursor_fade_blur: cursor_state.map_or(0.0,|c| c.fade_blur_radius.max(0.0)),
-            lens_camera_pad3: 0.0,
+            source_crop_width: self.config.source_crop_width,
             camera_rect: self.resolved_webcam_rect(),
             cursor_image_rect: self.recorded_cursor_rect(),
             source_uv: self.config.source_uv,
             window_mask_uv: self.config.window_mask_uv,
+            earlier_clicks: cursor_state.and_then(|state| state.earlier_clicks.as_deref()).copied().unwrap_or_default(),
+            ripple_size: self.ripple_size,
+            click_padding: 0.0,
             shutter_start,shutter_now,cursor_shutter_start,cursor_shutter_now,
         };
 
@@ -559,20 +562,8 @@ impl GpuCompositor {
             },
         );
 
-        // Ensure bind group is built (cached, only rebuilt when textures change)
-        self.prepare_source_filter()?;
+        let mut encoder = self.prepare_frame_source(shutter_start, shutter_now)?;
         self.ensure_bind_group();
-
-
-        // Encode and dispatch
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Composite Encoder"),
-            });
-
-        self.encode_source_mask(&mut encoder)?;
-        self.encode_source_filter(&mut encoder,shutter_start,shutter_now);
         let bind_group = self.bind_group.as_ref().unwrap();
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {

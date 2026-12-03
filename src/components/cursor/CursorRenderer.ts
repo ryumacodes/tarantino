@@ -215,28 +215,54 @@ export const drawCircleHighlight = (
   ctx: CanvasRenderingContext2D,
   circle: CircleHighlight,
   now: number,
-  cursorScale: number,
   highlightColor: string,
+  sourceWidth: number,
+  sourceHeight: number,
+  crop: { width: number; height: number } | null | undefined,
   transformFn: (x: number, y: number) => { x: number; y: number }
 ): boolean => {
   const age = now - circle.startTime;
   if (age > circle.duration) return false;
 
   const progress = age / circle.duration;
-  const alpha = (1 - progress) * 0.8;
-  const radius = 20 * cursorScale;
-
-  const { x: canvasX, y: canvasY } = transformFn(circle.x, circle.y);
+  const rise = Math.min(1, Math.max(0, progress / 0.15));
+  const fall = Math.min(1, Math.max(0, (progress - 0.15) / 0.75));
+  const alpha = 0.6 * rise * rise * (3 - 2 * rise) * (1 - fall * fall * (3 - 2 * fall));
+  const origin = transformFn(0, 0);
+  const extent = transformFn(1, 1);
+  const scaleX = Math.abs(extent.x - origin.x) / (sourceWidth * (crop?.width ?? 1));
+  const scaleY = Math.abs(extent.y - origin.y) / (sourceHeight * (crop?.height ?? 1));
+  if (scaleX <= 0 || scaleY <= 0 || alpha <= 0) return true;
+  const radius = sourceWidth * (0.002 + 0.028 * (1 - (1 - progress) ** 3));
+  const aa = 1.5 * Math.max(1, 1 / scaleX, 1 / scaleY);
+  const rimWidth = sourceWidth * 0.0007;
+  const outer = radius + aa;
+  const center = transformFn(circle.x, circle.y);
   const rgb = parseColor(highlightColor);
+  const smoothstep = (t: number) => {
+    const u = Math.max(0, Math.min(1, t));
+    return u * u * (3 - 2 * u);
+  };
 
   ctx.save();
+  ctx.translate(center.x, center.y);
+  ctx.scale(scaleX, scaleY);
+  const fill = ctx.createRadialGradient(0, 0, 0, 0, 0, outer);
+  const inner = Math.max(0, radius - rimWidth - aa);
+  for (let i = 0; i <= 16; i++) {
+    const distance = inner + (outer - inner) * i / 16;
+    const rim = 0.5 * (1 - smoothstep((Math.abs(distance - radius) - rimWidth) / aa));
+    const visibleFill = (1 - smoothstep((distance - radius + aa) / (2 * aa))) * (1 - rim);
+    const coverage = rim + visibleFill;
+    const tint = coverage > 0 ? visibleFill / coverage : 0;
+    fill.addColorStop(Math.min(1, distance / outer),
+      `rgba(${rgb.r * tint}, ${rgb.g * tint}, ${rgb.b * tint}, ${coverage})`);
+  }
+  ctx.globalAlpha *= alpha;
   ctx.beginPath();
-  ctx.arc(canvasX, canvasY, radius, 0, 2 * Math.PI);
-  ctx.fillStyle = `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${alpha * 0.3})`;
+  ctx.arc(0, 0, outer, 0, 2 * Math.PI);
+  ctx.fillStyle = fill;
   ctx.fill();
-  ctx.strokeStyle = `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${alpha})`;
-  ctx.lineWidth = 2;
-  ctx.stroke();
   ctx.restore();
 
   return true;

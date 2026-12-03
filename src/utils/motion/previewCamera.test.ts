@@ -1,7 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { previewCameraPose as pose, previewCameraVelocity as velocity } from './previewCamera';
+import { cursorScreenUV, previewCameraPose as pose, previewCameraVelocity as velocity } from './previewCamera';
 
 describe('preview camera motion',()=>{
+  it('projects historical display positions and rectangular window positions with their own scales', () => {
+    const layout = {planeWidth: 100, planeHeight: 80, viewportWidth: 200, viewportHeight: 100,
+      scale: 2, scaleY: 3, offsetX: 0, offsetY: 0};
+    expect(cursorScreenUV(.7, .25, pose(1, .5, .5, false, 100, 80), layout))
+      .toEqual({u: .6, v: .7});
+    expect(cursorScreenUV(.7, .25, layout, layout)).toEqual({u: .7, v: 1.1});
+  });
   it('detects zoom without panning and scales with clip speed',()=>{
     const before=pose(1.9,.5,.5,true,8,4),now=pose(2,.5,.5,true,8,4);
     expect(velocity(now,before,8,4,120,1,true)).toEqual({scale:expect.closeTo(6),x:0,y:0});

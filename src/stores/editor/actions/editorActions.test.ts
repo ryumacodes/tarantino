@@ -141,6 +141,31 @@ describe('timeline clip actions', () => {
   };
 
 describe('zoom block actions', () => {
+  it.each<[number, number | null, number | null]>([
+    [3000, 6000, 7000], [3000, 999.5, 4999.5], [3000, 100, 4100],
+    [3000, 99.9, null], [3000, 0, null], [40, 1000, 1140], [3000, null, null],
+  ])('duplicates a %s ms zoom into a %s ms gap', (length, gap, expectedEnd) => {
+    const source = { ...structuredClone(zoomBlock), end_time: 1000 + length, is_disabled: true };
+    const blocks = [source];
+    if (gap !== null) {
+      const start = source.end_time + gap;
+      blocks.push({ ...source, id: 'next', start_time: start, end_time: start + 100 });
+    }
+    const duration = gap === null ? source.end_time : 14000;
+    const state = { ...useEditorStore.getInitialState(), duration,
+      zoomAnalysis: { total_clicks: 0, session_duration: duration,
+        config: {enabled:true,zoom_factor:2,zoom_duration:2800,min_click_spacing:0}, zoom_blocks: blocks } };
+    harness(state, createZoomActions).duplicateZoomBlock(source.id);
+    const copy = blocks.find(block => block.id === 'generated-id');
+    if (expectedEnd === null) {
+      expect(copy).toBeUndefined();
+      expect(state.canUndo).toBe(false);
+    } else {
+      expect(copy).toMatchObject({start_time: source.end_time, end_time: expectedEnd, is_disabled: true});
+      expect(copy!.centers[0].time).toBe(source.centers[0].time + length);
+    }
+  });
+
   it('preserves the interpolated typing position on both sides of a split', () => {
     const typing = { ...structuredClone(zoomBlock), kind: 'typing' as const };
     const state = { ...useEditorStore.getInitialState(), duration: 5000,

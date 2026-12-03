@@ -89,11 +89,13 @@
 .project-info {
   display: flex;
   align-items: center;
+  min-width: 0;
 }
 
 .project-name-display {
   display: flex;
   align-items: center;
+  min-width: 0;
   gap: 6px;
 }
 
@@ -346,6 +348,12 @@
 }
 
 /* ── Export button ── */
+
+.cancel-export-button,
+.export-button.exporting {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
 
 .export-button {
   display: flex;

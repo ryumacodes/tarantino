@@ -58,3 +58,28 @@ it('removes a listener that finishes registering after unmount and ignores queue
   await mocks.listen.mock.calls[0][1]({ payload: 'settings' });
   expect(callbacks.onOpenSettings).not.toHaveBeenCalled();
 });
+
+it('opens notes with Option-translated slash and allows Escape in the notes field', () => {
+  class TextArea {}
+  const listen = vi.fn();
+  vi.stubGlobal('document', { addEventListener: listen, removeEventListener: vi.fn() });
+  vi.stubGlobal('HTMLTextAreaElement', TextArea);
+  vi.stubGlobal('HTMLInputElement', class {});
+  try {
+    const callbacks = { ...options(), showSpeakerNotes: true };
+    useCaptureShortcuts(callbacks);
+    const cleanup = mocks.effects[1]();
+    const press = listen.mock.calls[0][1];
+    const chord = { metaKey: true, altKey: true, key: '÷', code: 'Slash', preventDefault: vi.fn() };
+    press(chord);
+    expect(callbacks.onToggleSpeakerNotes).toHaveBeenCalledOnce();
+    const target = new TextArea();
+    press({ ...chord, target });
+    expect(callbacks.onToggleSpeakerNotes).toHaveBeenCalledOnce();
+    press({ key: 'Escape', target });
+    expect(callbacks.onCloseSpeakerNotes).toHaveBeenCalledOnce();
+    cleanup?.();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

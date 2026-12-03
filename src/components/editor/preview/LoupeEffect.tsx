@@ -1,6 +1,6 @@
 import type {CameraPreviewSource} from './CameraPreviewSource';
 import React, { useEffect, useMemo } from 'react';
-import { useFrame, useThree } from '@react-three/fiber';
+import { invalidate, useFrame, useThree } from '@react-three/fiber';
 import { Html } from '@react-three/drei';
 import { BlendFunction, Effect, EffectAttribute } from 'postprocessing';
 import { DataTexture, FloatType, RedFormat, Uniform, Vector2, type Texture, type WebGLRenderer, type WebGLRenderTarget } from 'three';
@@ -149,6 +149,7 @@ void mainImage(const in vec4 inputColor, const in vec2 uv, out vec4 outputColor)
 
 export class LoupeEffectImpl extends Effect {
   private pyramid:LoupePyramid | null = null;
+  idleWarmup: { zoom: number; bevel: number } | null = null;
   private previewLayers:LoupePreviewLayers | null = null;
   private sceneSource:{scene:Scene;camera:Camera;cursor:React.MutableRefObject<CursorEffectImpl | null>; cameraSource?:CameraPreviewSource} | null = null;
   setSceneSource(source:typeof this.sceneSource) { this.sceneSource=source; }
@@ -177,9 +178,15 @@ export class LoupeEffectImpl extends Effect {
     this.noise=noise;
   }
   override update(renderer:WebGLRenderer,input:WebGLRenderTarget) {
+    const visible = this.uniforms.get('lensPresence')!.value > 0;
+    const bevel = this.uniforms.get('lensBevel')!.value > 0;
+    const needsPyramid = !this.pyramid || this.pyramid.width !== input.width || this.pyramid.height !== input.height;
+    const warmup = !visible && this.idleWarmup && !useEditorStore.getState().isPlaying ? this.idleWarmup : null;
+    const warmupZoom = warmup && warmup.bevel > 0 && needsPyramid ? warmup.zoom : null;
     if (this.sceneSource) {
       this.sceneLayers=null;
-      if (this.uniforms.get('lensPresence')!.value>0 && (this.uniforms.get('lensBevel')!.value>0 || this.sceneSource.cameraSource)) {
+      const warmupLayers = warmup && this.sceneSource.cameraSource && !this.previewLayers?.matchesSize(input.width, input.height);
+      if (warmupLayers || warmupZoom !== null || (visible && (bevel || this.sceneSource.cameraSource))) {
         this.previewLayers ??= new LoupePreviewLayers(input.width,input.height);
         const {scene,camera,cursor,cameraSource}=this.sceneSource;
         this.sceneLayers=this.previewLayers.capture(renderer,scene,camera,input.width,input.height,
@@ -189,13 +196,13 @@ export class LoupeEffectImpl extends Effect {
     this.uniforms.get('lensForeground')!.value=this.sceneLayers?.foreground ?? input.texture;
     this.uniforms.get('lensBackground')!.value=this.sceneLayers?.background ?? input.texture;
     this.uniforms.get('lensSeparateLayers')!.value=this.sceneLayers ? 1 : 0;
-    if(this.uniforms.get('lensPresence')!.value<=0 || this.uniforms.get('lensBevel')!.value<=0) return;
+    if (warmupZoom === null && !(visible && bevel)) return;
     if(!this.pyramid || this.pyramid.width!==input.width || this.pyramid.height!==input.height) {
       this.pyramid?.dispose();
       this.pyramid=new LoupePyramid(input.width,input.height);
     }
     this.pyramid.update(renderer,this.sceneLayers?.foreground ?? input.texture,undefined,
-      loupeMipLevel(this.uniforms.get('lensZoom')!.value));
+      loupeMipLevel(warmupZoom ?? this.uniforms.get('lensZoom')!.value));
     this.uniforms.get('lensPyramid')!.value=this.pyramid.target.texture;
     this.uniforms.get('lensMipCount')!.value=this.pyramid.levels.length;
   }
@@ -221,6 +228,19 @@ export function LoupeEffect({videoTransformRef,cursorEffectRef,cameraSource}: {
     ? 'Magnifier camera-layer preview is not available yet'
     : null);
   const {frames,error} = useLoupeTrajectory(!unsupported);
+  useEffect(() => {
+    if (!frames.length || unsupported || error) return;
+    const warmup = () => {
+      const first = frames.find(frame => frame.presence > 0 && frame.radius > 0 && frame.bevel > 0)
+        ?? (cameraSource && frames.find(frame => frame.presence > 0 && frame.radius > 0));
+      if (first) {
+        effect.idleWarmup = first;
+        if (!useEditorStore.getState().isPlaying) invalidate();
+      }
+    };
+    const timer = window.setTimeout(warmup, 100);
+    return () => { window.clearTimeout(timer); effect.idleWarmup = null; };
+  }, [effect, frames, unsupported, error, cameraSource]);
   useEffect(()=>()=>effect.dispose(),[effect]);
   useFrame(()=>{
     const presence = effect.uniforms.get('lensPresence')!;

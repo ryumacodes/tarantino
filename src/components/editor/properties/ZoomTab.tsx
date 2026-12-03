@@ -1,8 +1,9 @@
 import { useShallow } from 'zustand/react/shallow';
-import React, { useState, useRef, useMemo } from 'react';
+import React, { useEffect, useMemo } from 'react';
 import { Zap, Target, Trash2, RotateCcw } from 'lucide-react';
 import { useEditorStore } from '../../../stores/editor';
 import type { TabProps } from './types';
+import { useEditGesture } from '../../../hooks/useEditGesture';
 import { ZoomPresentationControls } from './ZoomPresentationControls';
 import { RebuildZooms } from './RebuildZooms';
 import { manualZoomCenterUpdate, zoomCenterBounds, zoomPickerCenter } from '../../../utils/motion/zoomCenterBounds';
@@ -19,6 +20,7 @@ const ZoomTab: React.FC<TabProps> = ({ isExporting = false }) => {
     zoomAnalysis,
     zoomLoading,
     updateZoomBlock,
+    duplicateZoomBlock,
     deleteZoomBlock,
     selectedBlockId,
     visualSettings,
@@ -34,6 +36,7 @@ const ZoomTab: React.FC<TabProps> = ({ isExporting = false }) => {
     zoomAnalysis: state.zoomAnalysis,
     zoomLoading: state.zoomLoading,
     updateZoomBlock: state.updateZoomBlock,
+    duplicateZoomBlock: state.duplicateZoomBlock,
     deleteZoomBlock: state.deleteZoomBlock,
     selectedBlockId: state.selectedBlockId,
     visualSettings: state.visualSettings,
@@ -57,47 +60,18 @@ const ZoomTab: React.FC<TabProps> = ({ isExporting = false }) => {
     : { x: selectedBlock?.click_x ?? 0.5, y: selectedBlock?.click_y ?? 0.5 };
   const pickerAspect = crop ? crop.width / crop.height : videoWidth && videoHeight ? videoWidth / videoHeight : 16 / 9;
 
-  const getConstrainedBounds = (zoomFactor: number) => {
-    const bounds = zoomCenterBounds(zoomFactor, captureMode, !!selectedBlock?.loupe);
-    return { min: bounds.min * 100, max: bounds.max * 100 };
-  };
+  const { begin, end } = useEditGesture();
+  useEffect(() => end, [end, selectedBlockId, isExporting]);
 
-  // State for dragging zoom viewport
-  const [isDraggingViewport, setIsDraggingViewport] = useState(false);
-  const viewportRef = useRef<HTMLDivElement>(null);
-
-  const handleViewportMouseDown = (e: React.MouseEvent) => {
-    if (!selectedBlock) return;
-    e.preventDefault();
-    setIsDraggingViewport(true);
-    updateViewportPosition(e);
-  };
-
-  const handleViewportMouseMove = (e: React.MouseEvent) => {
-    if (!isDraggingViewport || !selectedBlock) return;
-    updateViewportPosition(e);
-  };
-
-  const handleViewportMouseUp = () => {
-    setIsDraggingViewport(false);
-  };
-
-  const updateViewportPosition = (e: React.MouseEvent) => {
-    if (!viewportRef.current || !selectedBlock) return;
-
-    const rect = viewportRef.current.getBoundingClientRect();
-    const x = (e.clientX - rect.left) / rect.width;
-    const y = (e.clientY - rect.top) / rect.height;
-
-    // Constrain to valid bounds
-    const bounds = getConstrainedBounds(selectedBlock.zoom_factor);
-    const constrainedX = Math.max(bounds.min / 100, Math.min(bounds.max / 100, x));
-    const constrainedY = Math.max(bounds.min / 100, Math.min(bounds.max / 100, y));
-
+  const updateViewportPosition = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!selectedBlock || isExporting) return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    const { min, max } = zoomCenterBounds(selectedBlock.zoom_factor, captureMode, !!selectedBlock.loupe);
+    const clamp = (value: number) => Math.max(min, Math.min(max, value));
     updateZoomBlock(selectedBlock.id, {
-      center_x: constrainedX,
-      center_y: constrainedY,
-      is_manual: true
+      center_x: clamp((event.clientX - rect.left) / rect.width),
+      center_y: clamp((event.clientY - rect.top) / rect.height),
+      is_manual: true,
     });
   };
 
@@ -116,31 +90,30 @@ const ZoomTab: React.FC<TabProps> = ({ isExporting = false }) => {
         <div className="empty-state">
           <Zap size={24} />
           <p>No zoom data available</p>
-          <span>Zoom blocks will be created automatically from mouse clicks during recording</span>
+          <span>Automatic zooms use recorded clicks, drags, and typing.</span>
         </div>
       ) : (
         <>
           {selectedBlock ? (
             <div className="section">
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
-                <span className={`confidence-badge ${selectedBlock.is_manual ? 'confidence-high' : 'confidence-medium'}`}>
+              <div style={{ display: 'grid', gridTemplateColumns: '4.5rem minmax(0, 1fr)', alignItems: 'center', marginBottom: '12px' }}>
+                <span style={{ justifySelf: 'start' }} className={`confidence-badge ${selectedBlock.is_manual ? 'confidence-high' : 'confidence-medium'}`}>
                   {selectedBlock.is_manual ? 'Manual' : 'Auto'}
                 </span>
-                {selectedBlock.is_manual && (
-                  <button
-                    className="editor-btn editor-btn--ghost editor-btn--small"
-                    onClick={() => updateZoomBlock(selectedBlock.id, {
-                      center_x: selectedBlock.click_x,
-                      center_y: selectedBlock.click_y,
-                      is_manual: false
-                    })}
-                    title="Reset center to original click position"
-                    disabled={isExporting}
-                  >
-                    <RotateCcw size={12} />
-                    Reset
-                  </button>
-                )}
+                <button
+                  className="editor-btn editor-btn--ghost editor-btn--small"
+                  style={{ justifySelf: 'end', visibility: selectedBlock.is_manual ? 'visible' : 'hidden' }}
+                  onClick={() => updateZoomBlock(selectedBlock.id, {
+                    center_x: selectedBlock.click_x,
+                    center_y: selectedBlock.click_y,
+                    is_manual: false
+                  })}
+                  title="Restore automatic framing"
+                  disabled={isExporting || !selectedBlock.is_manual}
+                >
+                  <RotateCcw size={12} />
+                  Restore automatic framing
+                </button>
               </div>
 
               <div className="control-group">
@@ -269,16 +242,24 @@ const ZoomTab: React.FC<TabProps> = ({ isExporting = false }) => {
               <div className="control-group">
                 <label>Zoom Position</label>
                 <div
-                  ref={viewportRef}
+                  key={selectedBlock.id}
                   className="zoom-viewport-picker"
-                  onMouseDown={isExporting ? undefined : handleViewportMouseDown}
-                  onMouseMove={isExporting ? undefined : handleViewportMouseMove}
-                  onMouseUp={isExporting ? undefined : handleViewportMouseUp}
-                  onMouseLeave={isExporting ? undefined : handleViewportMouseUp}
+                  onPointerDown={event => {
+                    if (isExporting || event.button !== 0 || !event.isPrimary) return;
+                    event.preventDefault();
+                    event.currentTarget.setPointerCapture(event.pointerId);
+                    begin();
+                    updateViewportPosition(event);
+                  }}
+                  onPointerMove={event => {
+                    if (event.isPrimary && event.currentTarget.hasPointerCapture(event.pointerId)) updateViewportPosition(event);
+                  }}
+                  onLostPointerCapture={end}
                   style={{
                     position: 'relative',
                     width: '100%',
                     aspectRatio: pickerAspect,
+                    touchAction: 'none',
                     background: 'var(--editor-bg-tertiary)',
                     borderRadius: '6px',
                     border: '1px solid var(--editor-border)',
@@ -344,11 +325,17 @@ const ZoomTab: React.FC<TabProps> = ({ isExporting = false }) => {
                   </div>
                 </div>
                 <small className="setting-hint" style={{ marginTop: '6px', display: 'block' }}>
-                  Click or drag to set zoom center
+                  {selectedBlock.is_manual ? 'Drag to move the fixed center.'
+                    : selectedBlock.kind === 'typing' ? 'Frames typing activity. Drag to set a fixed center.'
+                    : 'The view holds while the pointer moves within one area. Drag to set a fixed center.'}
                 </small>
               </div>
 
               <div className="block-actions" style={{ marginTop: '16px' }}>
+                <button className="editor-btn editor-btn--secondary" disabled={isExporting}
+                  onClick={() => duplicateZoomBlock(selectedBlock.id)}>
+                  Duplicate zoom
+                </button>
                 <button
                   className="editor-btn editor-btn--danger"
                   onClick={() => {

@@ -1,3 +1,6 @@
+mod disk;
+pub(crate) use disk::set_cache_directory;
+
 use super::{Detector, reader::Reader};
 use crate::cursor_renderer::planner::{input::RecordingInput, press::Kind};
 use anyhow::{Context, Result, ensure};
@@ -11,11 +14,13 @@ use std::{
     time::SystemTime,
 };
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 struct VideoIdentity {
     path: PathBuf,
     size: u64,
     modified: SystemTime,
+    inode: u64,
+    changed: (i64, i64),
 }
 
 impl VideoIdentity {
@@ -24,7 +29,10 @@ impl VideoIdentity {
             .canonicalize()
             .context("Cannot locate hover analysis video")?;
         let metadata = path.metadata()?;
+        use std::os::unix::fs::MetadataExt;
         Ok(Self {
+            inode: metadata.ino(),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
             path,
             size: metadata.len(),
             modified: metadata.modified()?,
@@ -32,14 +40,18 @@ impl VideoIdentity {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 struct Key {
     video: VideoIdentity,
     input_hash: u64,
     source_size: (u32, u32),
 }
 
-type Entry = Arc<Mutex<Option<Arc<Vec<f64>>>>>;
+struct Analysis {
+    through_ms: f64,
+    times: Arc<Vec<f64>>,
+}
+type Entry = Arc<Mutex<Option<Analysis>>>;
 #[derive(Default)]
 struct Cache(VecDeque<(Key, Entry)>);
 
@@ -75,6 +87,15 @@ pub fn analyze(video: &Path, sidecar: &Path, source_size: (u32, u32)) -> Result<
 
 pub fn analyze_with_check(video: &Path, sidecar: &Path, source_size: (u32, u32),
     check: &dyn Fn() -> Result<()>) -> Result<Arc<Vec<f64>>> {
+    analyze_through(video, sidecar, source_size, None, check)
+}
+
+/// A longer cached result may satisfy a shorter motion window. Its caller
+/// selects constraints within the window after assembling the pointer track.
+pub fn analyze_through(video: &Path, sidecar: &Path, source_size: (u32, u32),
+    end: Option<f64>, check: &dyn Fn() -> Result<()>) -> Result<Arc<Vec<f64>>> {
+    // Nearby trim adjustments can reuse the same second of decoded pictures.
+    let through_ms = end.map_or(f64::INFINITY, |t| (t / 1000.0).ceil() * 1000.0);
     check()?;
     let bytes = std::fs::read(sidecar).context("Cannot read hover cursor input")?;
     let mut hash = DefaultHasher::new();
@@ -92,22 +113,31 @@ pub fn analyze_with_check(video: &Path, sidecar: &Path, source_size: (u32, u32),
         }
     };
     check()?;
-    if let Some(times) = cached.as_ref() {
-        return Ok(times.clone());
+    if let Some(result) = cached.as_ref().filter(|r| r.through_ms >= through_ms) {
+        return Ok(result.times.clone());
     }
-    let times = analyze_uncached(video, &bytes, source_size, check)?;
+    if let Some(saved) = disk::load(&key, through_ms) {
+        check()?;
+        let times = saved.times.clone();
+        *cached = Some(saved);
+        return Ok(times);
+    }
+    // Grow coverage geometrically when an edit repeatedly extends the same recording.
+    let through_ms = cached.as_ref().map_or(through_ms, |old| through_ms.max(old.through_ms * 2.0));
+    let result = analyze_uncached(video, &bytes, source_size, through_ms, check)?;
     check()?;
     ensure!(
         VideoIdentity::read(video)? == key.video,
         "Video changed during hover analysis"
     );
-    let times = Arc::new(times);
-    *cached = Some(times.clone());
+    disk::save(&key, &result);
+    let times = result.times.clone();
+    *cached = Some(result);
     Ok(times)
 }
 
-fn analyze_uncached(video: &Path, bytes: &[u8], source_size: (u32, u32),
-    check: &dyn Fn() -> Result<()>) -> Result<Vec<f64>> {
+fn analyze_uncached(video: &Path, bytes: &[u8], source_size: (u32, u32), through_ms: f64,
+    check: &dyn Fn() -> Result<()>) -> Result<Analysis> {
     ensure!(
         source_size.0 > 0 && source_size.1 > 0,
         "Invalid hover source size"
@@ -115,7 +145,7 @@ fn analyze_uncached(video: &Path, bytes: &[u8], source_size: (u32, u32),
     let value = serde_json::from_slice(bytes).context("Invalid hover cursor input")?;
     let (input, samples) = RecordingInput::parse_for_hover(&value, source_size)?;
     if !samples.iter().any(|sample| sample.free) {
-        return Ok(Vec::new());
+        return Ok(Analysis { through_ms: f64::INFINITY, times: Arc::default() });
     }
     let downscale = (input.width / source_size.0 as f64).min(1.0);
     let width = (source_size.0 as f64 * downscale).round().max(1.0) as u32;
@@ -129,9 +159,11 @@ fn analyze_uncached(video: &Path, bytes: &[u8], source_size: (u32, u32),
     let spans = super::spans::decode_spans(&samples);
     let mut detector = Detector::new(samples, clicks, width as f64 / input.width)?;
     let mut times = Vec::new();
+    let complete = spans.last().is_none_or(|span| span[1] <= through_ms);
     for [start, end] in spans {
+        if start > through_ms { break; }
         check()?;
-        let mut reader = Reader::open_range(video, width, height, start, end)?;
+        let mut reader = Reader::open_range(video, width, height, start, end.min(through_ms))?;
         loop {
             check()?;
             let Some(frame) = reader.next_reusing(detector.take_recycled())? else { break };
@@ -141,7 +173,7 @@ fn analyze_uncached(video: &Path, bytes: &[u8], source_size: (u32, u32),
             }
         }
     }
-    Ok(times)
+    Ok(Analysis { through_ms: if complete { f64::INFINITY } else { through_ms }, times: Arc::new(times) })
 }
 
 #[cfg(test)]
@@ -179,11 +211,35 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    fn key(input_hash: u64) -> Key {
+    #[test]
+    #[ignore = "requires a local recording with pointer input and hardware decoding"]
+    fn bounded_decode_matches_full_recorded_hover_times() {
+        let video = PathBuf::from(std::env::var("TARANTINO_HOVER_RECORDING").unwrap());
+        let size = (
+            std::env::var("TARANTINO_HOVER_WIDTH").unwrap().parse().unwrap(),
+            std::env::var("TARANTINO_HOVER_HEIGHT").unwrap().parse().unwrap(),
+        );
+        let bytes = std::fs::read(video.with_extension("mouse.json")).unwrap();
+        let end: f64 = std::env::var("TARANTINO_HOVER_END_MS").unwrap().parse().unwrap();
+        let mut expected = None;
+        for limit in [end, f64::INFINITY, f64::INFINITY, end] {
+            let start = std::time::Instant::now();
+            let result = analyze_uncached(&video, &bytes, size, limit, &|| Ok(())).unwrap();
+            let prefix: Vec<_> = result.times.iter().copied().filter(|&t| t <= end).collect();
+            println!("limit={limit} elapsed_ms={:.2} detected={} prefix={prefix:?}",
+                start.elapsed().as_secs_f64()*1000.0, result.times.len());
+            if let Some(previous) = &expected { assert_eq!(previous, &prefix); }
+            expected = Some(prefix);
+        }
+    }
+
+    pub(super) fn key(input_hash: u64) -> Key {
         Key {
             video: VideoIdentity {
                 path: PathBuf::from("recording.mp4"),
                 size: 100,
+                inode: 1,
+                changed: (0, 0),
                 modified: SystemTime::UNIX_EPOCH,
             },
             input_hash,

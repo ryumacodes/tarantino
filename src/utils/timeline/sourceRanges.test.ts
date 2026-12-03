@@ -102,6 +102,21 @@ it('places new zooms in source time and splits an existing zoom instead of overl
 });
 
 
+it('uses the editing clock and exact source margins for Add Zoom across a cut to 2×', () => {
+  const timeline = {...state, duration:14000, clips:[
+    clip('out',0,0,3000.5,1), clip('in',3000.5,7500.25,3249.875,2),
+  ], zoomAnalysis:{total_clicks:2,session_duration:14000,
+    config:{enabled:true,zoom_factor:2,zoom_duration:2800,min_click_spacing:0},
+    zoom_blocks:[[1200,5552],[8053,10853]].map(([start_time,end_time],i)=>({
+      id:String(i),start_time,end_time,zoom_factor:2,click_x:.5,click_y:.5,center_x:.5,center_y:.5,is_manual:false,
+    }))}};
+  expect(newSourceZoomRange(timeline,3000.5)).toEqual({start_time:3000.5,end_time:5552,splitBlockId:'0'});
+  expect(newSourceZoomRange(timeline,3000.75)).toEqual({start_time:7500.75,end_time:8053});
+  expect(newSourceZoomRange(timeline,3227)).toBeNull(); // 99.75 ms of free space
+  expect(newSourceZoomRange(timeline,3326.75)).toBeNull(); // 99.75 ms inside the block
+  expect(newSourceZoomRange(timeline,3327)).toEqual({start_time:8153.25,end_time:10853,splitBlockId:'1'});
+});
+
 it('keeps moved and resized zooms between neighbors without changing their durations on move', () => {
   const block = (id:string,start_time:number,end_time:number) => ({id,start_time,end_time,
     zoom_factor:2,is_manual:true,center_x:0.5,center_y:0.5,click_x:0.5,click_y:0.5});
@@ -133,4 +148,16 @@ it('indexes the same edit constraints for unsorted and equal-start zooms', () =>
   for (const block of blocks) expect(indexed.get(block.id)).toEqual(zoomRangeLimits(block.id,blocks,6000));
   expect(blocks).toEqual(original);
   expect(indexZoomRangeLimits([],6000).size).toBe(0);
+});
+
+it('splits the first stored overlapping range and picks up reordered edits', () => {
+  const zoom = {zoom_factor:2,click_x:0.5,click_y:0.5,center_x:0.5,center_y:0.5,is_manual:true};
+  const inner = {...zoom,id:'inner',start_time:2000,end_time:4000};
+  const outer = {...zoom,id:'outer',start_time:1000,end_time:5000};
+  const analysis = {zoom_blocks:[inner,outer],total_clicks:0,session_duration:6000,
+    config:{enabled:true,zoom_factor:2,zoom_duration:3000,min_click_spacing:500}};
+  const timeline = {...state,clips:[clip('video',0,0,6000,1)],zoomAnalysis:analysis};
+  expect(newSourceZoomRange(timeline,3000)?.splitBlockId).toBe('inner');
+  expect(newSourceZoomRange(timeline,2000)?.splitBlockId).toBe('outer');
+  expect(newSourceZoomRange({...timeline,zoomAnalysis:{...analysis,zoom_blocks:[outer,inner]}},3000)?.splitBlockId).toBe('outer');
 });

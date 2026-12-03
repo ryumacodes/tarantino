@@ -12,10 +12,11 @@ impl TypingActivity {
     }
     pub(crate) fn from_value(value: &serde_json::Value) -> Self {
         let all = value["key_events"].as_array().into_iter().flatten();
-        let mut all_keys: Vec<_> = all.clone().filter_map(|key| key["timestamp"].as_u64()).collect();
-        let mut keys: Vec<_> = all
+        let mut keys: Vec<_> = all.clone()
             .filter(|key| key["is_release"].as_bool() != Some(true))
             .filter_map(|key| key["timestamp"].as_u64()).collect();
+        if keys.len() < 3 { return Self::default(); }
+        let mut all_keys: Vec<_> = all.filter_map(|key| key["timestamp"].as_u64()).collect();
         let mut pointer: Vec<_> = value["mouse_events"].as_array().into_iter().flatten()
             .filter_map(|event| event.get("base").unwrap_or(event)["timestamp"].as_u64()).collect();
         keys.sort_unstable();
@@ -26,8 +27,7 @@ impl TypingActivity {
     pub(crate) fn active(&self, time: f64) -> bool {
         if !time.is_finite() || time < 0.0 { return false; }
         let end = self.keys.partition_point(|&key| key as f64 <= time);
-        let start = self.keys.partition_point(|&key| (key as f64) < time - 1800.0);
-        if end - start < 3 { return false; }
+        if end < 3 || (self.keys[end - 3] as f64) < time - 1800.0 { return false; }
         let latest_key = self.all_keys[self.all_keys.partition_point(|&key| key as f64 <= time) - 1];
         let pointer_end = self.pointer.partition_point(|&point| point as f64 <= time);
         pointer_end == 0 || self.pointer[pointer_end - 1] <= latest_key
@@ -124,7 +124,7 @@ mod tests {
         for fps in [24,30,60,120] {
             let response = crate::commands::video::compute_cursor_trajectory(
                 path.to_string_lossy().into_owned(),2500,fps,100,100,1.0,false,2000,false,0,
-                false,None,None,None,None,None,None,None,None, None,None,None,Some(false), None, None, None).await.unwrap();
+                false,None,None,None,None,None,None,None,None, None,None,None,Some(false), None, None, None,None, None).await.unwrap();
             let preview: Vec<[f32;10]> = serde_json::from_str(&response).unwrap();
             let range = ExportRange{start_ms:500,end_ms:2500};
             let export = simulate_cursor_range_with_activity(&events,&spring,fps as f64,range,&None,

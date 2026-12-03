@@ -6,6 +6,51 @@ pub(crate) struct Plan {
     pub output_window: [f64; 4],
 }
 
+/// Convert a rendered source rectangle into a tile in the sampled texture.
+/// `view` is the logical image's UV rectangle within that texture.
+pub(crate) fn projected(
+    texture_size: [u32; 2],
+    view: [f64; 4],
+    rectangle: [f64; 4],
+    visible: [f64; 4],
+) -> Option<Plan> {
+    projected_shutter(texture_size, view, [rectangle, rectangle], visible)
+}
+
+/// Cover the complete source-UV interval sampled between two shutter rectangles.
+pub(crate) fn projected_shutter(
+    texture_size: [u32; 2],
+    view: [f64; 4],
+    rectangles: [[f64; 4]; 2],
+    visible: [f64; 4],
+) -> Option<Plan> {
+    if view.iter().chain(visible.iter()).chain(rectangles.iter().flatten())
+            .any(|v| !v.is_finite())
+        || view[2] <= 0.0 || view[3] <= 0.0
+        || visible[2] <= 0.0 || visible[3] <= 0.0
+        || rectangles.iter().any(|r| r[2] <= 0.0 || r[3] <= 0.0)
+        || texture_size.contains(&0)
+    {
+        return None;
+    }
+    let scale = rectangles[0][2] / view[2] / texture_size[0] as f64;
+    let mut bounds = [0.0; 4];
+    for axis in 0..2 {
+        let mut low = f64::INFINITY;
+        let mut high = f64::NEG_INFINITY;
+        for rectangle in rectangles {
+            let inverse = |position: f64| view[axis] +
+                (position - rectangle[axis]) / rectangle[axis + 2] * view[axis + 2];
+            low = low.min(inverse(visible[axis]));
+            high = high.max(inverse(visible[axis] + visible[axis + 2]));
+        }
+        bounds[axis] = low * texture_size[axis] as f64 * scale;
+        bounds[axis + 2] = (high - low) * texture_size[axis] as f64 * scale;
+    }
+    plan(texture_size, texture_size.map(f64::from), [0.0, 0.0, 1.0, 1.0],
+        scale, [0.0; 2], Some(bounds))
+}
+
 /// Plan an enhancement tile in decoded pixels, retaining its source UV window.
 pub(crate) fn plan(
     decoded_size: [u32; 2],

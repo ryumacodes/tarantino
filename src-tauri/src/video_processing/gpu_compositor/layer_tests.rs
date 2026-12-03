@@ -15,7 +15,7 @@ fn glass_layers_preserve_window_mask_backdrop_and_cached_frame_updates() {
         // Color UI currently resolves hex to opaque; exercise the compositor's
         // alpha contract directly rather than mistaking that for alpha coverage.
         config.background_color[3]=if background=="#20408080" {128.0/255.0} else {1.0};
-        let (iw,ih)=(config.input_width,config.input_height);
+        let [iw,ih]=config.source_size;
         let mut compositor=GpuCompositor::new(config,None,1.0,[1.0;3],None).unwrap();
         assert_eq!(compositor.loupe_layers.foreground.width(),1,"ordinary exports must not allocate full layers");
         for scale in [1.0,1.6] {for red in [100u8,220] {
@@ -85,7 +85,7 @@ fn camera_opacity_blends_without_replacing_cached_texture() {
     let mut config=build_gpu_config_with_webcam(&settings,&None,Some(64),Some(64));
     config.motion_blur_enabled=false;
     config.webcam=Some(WebcamConfig{pos_x:0.5,pos_y:0.5,size:0.5,shape:"roundrect".into()});
-    let source=[0,0,0,255].repeat((config.input_width*config.input_height) as usize);
+    let source=[0,0,0,255].repeat((config.source_size[0]*config.source_size[1]) as usize);
     let mut compositor=GpuCompositor::new(config,None,1.0,[1.0;3],None).unwrap();
     compositor.set_webcam_texture(8,8);
     compositor.upload_webcam_frame(&[200,80,40,255].repeat(64),8,8);
@@ -112,7 +112,7 @@ fn magnifier_excludes_camera_from_content_without_hiding_stage_camera() {
     let mut config=build_gpu_config_with_webcam(&settings,&None,Some(64),Some(64));
     config.motion_blur_enabled=false;
     config.webcam=Some(WebcamConfig{pos_x:0.5,pos_y:0.5,size:0.8,shape:"roundrect".into()});
-    let source=[0,40,100,255].repeat((config.input_width*config.input_height) as usize);
+    let source=[0,40,100,255].repeat((config.source_size[0]*config.source_size[1]) as usize);
     let mut compositor=GpuCompositor::new(config,None,1.0,[1.0;3],None).unwrap();
     compositor.set_webcam_texture(8,8);
     compositor.upload_webcam_frame(&[200,0,0,255].repeat(64),8,8);
@@ -150,7 +150,7 @@ fn write_camera_layer_preview_fixtures() {
         let mut config=build_gpu_config_with_webcam(&settings,&None,Some(64),Some(48));
         config.motion_blur_enabled=false;
         config.webcam=Some(WebcamConfig{pos_x:0.5,pos_y:0.5,size:0.5,shape:shape.into()});
-        let source=[0,0,0,255].repeat((config.input_width*config.input_height) as usize);
+        let source=[0,0,0,255].repeat((config.source_size[0]*config.source_size[1]) as usize);
         let texture:Vec<u8>=(0..sh).flat_map(|y|(0..sw).flat_map(move|x|
             [(x*255/(sw-1)) as u8,(y*255/(sh-1)) as u8,if x<sw/2 {30}else{220},if y<sh/2 {128}else{255}])).collect();
         let mut compositor=GpuCompositor::new(config,None,1.0,[1.0;3],None).unwrap();
@@ -176,7 +176,7 @@ fn camera_mirror_swaps_content_without_moving_mask() {
     assert!(config.webcam_mirrored);
     config.motion_blur_enabled=false;
     config.webcam=Some(WebcamConfig{pos_x:0.5,pos_y:0.5,size:0.5,shape:"roundrect".into()});
-    let source=[0,0,0,255].repeat((config.input_width*config.input_height) as usize);
+    let source=[0,0,0,255].repeat((config.source_size[0]*config.source_size[1]) as usize);
     let mut compositor=GpuCompositor::new(config,None,1.0,[1.0;3],None).unwrap();
     let texture:Vec<u8>=(0..64).flat_map(|i|if i%8<4 {[255,0,0,255]} else {[0,0,255,255]}).collect();
     compositor.set_webcam_texture(8,8);
@@ -203,7 +203,7 @@ fn camera_rectangles_resize_translate_and_restore_without_stale_pixels() {
     let mut config=build_gpu_config_with_webcam(&settings,&None,Some(64),Some(48));
     config.motion_blur_enabled=false;
     config.webcam=Some(WebcamConfig{pos_x:0.5,pos_y:0.5,size:1.0,shape:"fullscreen".into()});
-    let source=[0,0,0,255].repeat((config.input_width*config.input_height) as usize);
+    let source=[0,0,0,255].repeat((config.source_size[0]*config.source_size[1]) as usize);
     let mut compositor=GpuCompositor::new(config,None,1.0,[1.0;3],None).unwrap();
     compositor.set_webcam_texture(8,8);
     compositor.upload_webcam_frame(&[200,80,40,255].repeat(64),8,8);
@@ -223,4 +223,32 @@ fn camera_rectangles_resize_translate_and_restore_without_stale_pixels() {
     compositor.set_webcam_rect(None).unwrap();
     let restored=compositor.composite_frame(&source,&zoom,None).unwrap();
     assert!(restored.chunks_exact(4).all(|p|p==[200,80,40,255]));
+}
+
+#[test]
+#[ignore = "requires native GPU; pixel-aligned footage sampling"]
+fn unit_scale_footage_preserves_one_pixel_lines() {
+    let settings = serde_json::from_value(serde_json::json!({
+        "resolution": {"width": 64, "height": 64},
+        "visual_settings": {"padding": 0, "corner_radius": 0, "shadow_enabled": false,
+            "motion_blur_enabled": false}
+    })).unwrap();
+    let camera = ZoomFrameState { rect: None, scale: 1.0, center_x: 0.5, center_y: 0.5 };
+    let mut source = vec![255; 64 * 64 * 4];
+    for (index, pixel) in source.chunks_exact_mut(4).enumerate() {
+        let x = index % 64;
+        let y = index / 64;
+        pixel[0] = if x % 2 == 0 { 255 } else { 0 };
+        pixel[1] = if y % 2 == 0 { 255 } else { 0 };
+    }
+    for window in [false, true] {
+        let mut config = build_gpu_config_with_webcam(&settings, &None, Some(64), Some(64));
+        config.window_mode = window;
+        let mut gpu = GpuCompositor::new(config, None, 1.0, [1.0; 3], None).unwrap();
+        let output = gpu.composite_frame(&source, &camera, None).unwrap();
+        for y in 8..56 {
+            let row = (y * 64 + 8) * 4;
+            assert_eq!(&output[row..row + 48 * 4], &source[row..row + 48 * 4], "window={window}, y={y}");
+        }
+    }
 }

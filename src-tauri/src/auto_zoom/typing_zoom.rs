@@ -483,19 +483,20 @@ pub fn validate_zoom_blocks(blocks: &mut Vec<ZoomBlock>, duration_ms: u64) {
 
     blocks.sort_by_key(|b| b.start_time);
 
-    for block in blocks.iter_mut() {
-        block.end_time = block.end_time.min(duration_ms);
-    }
-
-    // Zero-gap: truncate A.end to B.start (no merge, no gap)
-    for i in 1..blocks.len() {
-        if blocks[i - 1].end_time > blocks[i].start_time {
-            blocks[i - 1].end_time = blocks[i].start_time;
+    // Only a surviving range can interrupt an earlier one. Resolve later
+    // ranges first so discarding a short typing interval leaves no gap.
+    let mut next_start = duration_ms;
+    blocks.reverse();
+    blocks.retain_mut(|block| {
+        block.end_time = block.end_time.min(next_start);
+        let minimum_duration = if block.kind == "click" { 0 } else { 500 };
+        if block.end_time.saturating_sub(block.start_time) <= minimum_duration {
+            return false;
         }
-    }
-
-    // Short click ranges can occur near the end of a brief recording.
-    blocks.retain(|b| b.end_time > b.start_time.saturating_add(if b.kind == "click" { 0 } else { 500 }));
+        next_start = block.start_time;
+        true
+    });
+    blocks.reverse();
 }
 
 #[cfg(test)]

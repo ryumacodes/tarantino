@@ -17,7 +17,7 @@ export function RebuildZooms({ disabled }: { disabled: boolean }) {
   const [notice, setNotice] = useState<Notice | null>(null);
   useEffect(() => { setNotice(null); setPending(false); }, [path, revision]);
 
-  const rebuild = async () => {
+  const rebuild = async (mode: 'rebuild' | 'restoreDefaults') => {
     const isCurrent = () => {
       const state = useEditorStore.getState();
       return state.videoFilePath === path && state.recordingRevision === revision;
@@ -25,13 +25,15 @@ export function RebuildZooms({ disabled }: { disabled: boolean }) {
     setPending(true);
     setNotice(null);
     try {
-      const applied = await regenerate();
+      const applied = await regenerate(mode);
       if (applied && isCurrent()) {
         const result = useEditorStore.getState().zoomAnalysis;
         const automatic = result?.zoom_blocks.filter(block => !block.is_manual) ?? [];
         const typing = automatic.filter(block => block.kind === 'typing').length;
         const clicks = automatic.length - typing;
-        const text = automatic.length
+        const text = mode === 'restoreDefaults'
+          ? `Restored ${automatic.length} default zoom range${automatic.length === 1 ? '' : 's'}. Undo is available.`
+          : automatic.length
           ? `Rebuilt ${automatic.length} automatic zoom${automatic.length === 1 ? '' : 's'}: ${clicks} click/drag, ${typing} typing. Undo is available.`
           : 'No automatic zooms were generated from this recording’s input. You can add zooms manually or undo this rebuild.';
         setNotice({ text, analysis: result, revision });
@@ -45,10 +47,13 @@ export function RebuildZooms({ disabled }: { disabled: boolean }) {
   // Editing or undoing the result invalidates its summary immediately.
   const message = notice?.analysis === analysis && notice?.revision === revision ? notice.text : '';
   return <div className="section">
-    <button className="editor-btn editor-btn--secondary" disabled={disabled || pending || !path} onClick={rebuild}>
-      {pending ? 'Analyzing recorded input…' : 'Rebuild automatic zooms'}
+    <button className="editor-btn editor-btn--secondary" disabled={disabled || pending || !path} onClick={() => rebuild('rebuild')}>
+      Rebuild automatic zooms
     </button>
     <p className="setting-hint">Replace automatic zooms from recorded clicks, drags, and typing. Manual zooms keep their ranges.</p>
-    {message && <p className="setting-hint" role="status">{message}</p>}
+    <button className="editor-btn editor-btn--secondary" disabled={disabled || pending || !path}
+      onClick={() => rebuild('restoreDefaults')}>Restore default zoom ranges</button>
+    <p className="setting-hint">Replace all zoom ranges, including manual ones, with the defaults from recorded clicks.</p>
+    {(pending || message) && <p className="setting-hint" role="status">{pending ? 'Analyzing recorded input…' : message}</p>}
   </div>;
 }

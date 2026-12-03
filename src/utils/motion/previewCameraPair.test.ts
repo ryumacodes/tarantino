@@ -33,3 +33,40 @@ it('does not sample trimmed-out source motion at the start of a legacy project',
  expect(previewCameraPair(legacy,10,frames,60).canBlur).toBe(false);
  expect(previewCameraPair(legacy,20,frames,60).canBlur).toBe(true);
 });
+it('keeps the same shutter when paused, resumed or scrubbed in either direction',()=>{
+ const state={...fast,isPlaying:true,playbackRevision:1};
+ const expected=previewCameraPair(state,500,frames,60);
+ expect(expected.before).not.toEqual(expected.now);
+ for(const isPlaying of [false,true]){
+  for(const previousTime of [300,500,900]){
+   previewCameraPair(state,previousTime,frames,60);
+   const updated={...state,isPlaying,playbackRevision:2};
+   expect(previewCameraPair(updated,500,frames,60)).toEqual(expected);
+  }
+ }
+});
+
+it('preserves the shutter across an audio-only split at fractional source time',()=>{
+ const split=253.5;
+ const left={...clip('left',0,25,2),duration:split,sourceOut:532};
+ const right={...clip('right',split,532,2),systemVolume:.25};
+ const state={...fast,clips:[left,right]};
+ const unsplit={...state,clips:[clip('whole',0,25,2)]};
+ for(const fps of [24,30,60,120]){
+  const time=Math.ceil(split*fps/1000)*1000/fps;
+  const pair=previewCameraPair(state,time,frames,fps);
+  expect(pair.canBlur).toBe(true);
+  expect(pair.before).toEqual(previewCameraPair(unsplit,time,frames,fps).before);
+ }
+});
+
+it('resets the shutter when a short intervening cut ends between output frames',()=>{
+ const trackAbove={...track,id:'insert',order:-1};
+ const insert={...clip('insert',250,1400,1),duration:2,trackId:trackAbove.id};
+ const state={...fast,tracks:[track,trackAbove],clips:[clip('base',0,0,1),insert]};
+ for(const fps of [24,30,60,120]){
+  const pair=previewCameraPair(state,254,frames,fps);
+  expect(pair.canBlur).toBe(false);
+  expect(pair.before).toEqual(pair.now);
+ }
+});

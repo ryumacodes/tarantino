@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { sampleCursorFrame, cursorSegmentIndex } from './cursorSampling';
+import { sampleCursorFrame, cursorSegmentIndex, recentCursorClicks } from './cursorSampling';
 
 const frames = [
   [0, 0, 1, 0, 0, .2, .3, 0, 0, 0],
@@ -61,4 +61,18 @@ it('finds sorted edit segments across fractional cuts, gaps and backwards seeks'
     expect(cursorSegmentIndex(segments, time)).toBe(segments.findIndex(([start, end]) => start <= time && time < end));
   }
   expect(cursorSegmentIndex([], 0)).toBe(-1);
+});
+
+it('samples rapid presses in source order between ticks and expires each effect at its own boundary', () => {
+  const presses = [100, 102, 104, 105].map((time, index) => [time, index / 4, 0.5]);
+  const circlesAt = (time: number) => recentCursorClicks(presses, time, 450);
+  expect(circlesAt(105.5)).toEqual([
+    { progress: 3.5 / 450, x: 0.25, y: 0.5 },
+    { progress: 1.5 / 450, x: 0.5, y: 0.5 },
+    { progress: 0.5 / 450, x: 0.75, y: 0.5 },
+  ]);
+  expect(circlesAt(554).map(click => click.x)).toEqual([0.75]);
+  expect(circlesAt(555)).toEqual([]);
+  expect(circlesAt(102).map(click => click.x)).toEqual([0]);
+  expect(circlesAt(100)).toEqual([]);
 });

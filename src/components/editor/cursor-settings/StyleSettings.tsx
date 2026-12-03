@@ -2,7 +2,9 @@ import { isMacRuntime } from '../../../utils/platform';
 import React, { useRef, useState, useEffect, useCallback } from 'react';
 import { EyeOff } from 'lucide-react';
 import { CursorStylePreview, type CursorStyle } from './CursorStylePreview';
-import type { VisualSettings } from '../../../stores/editor';
+import { DEFAULT_VISUAL_SETTINGS, useEditorStore, type VisualSettings } from '../../../stores/editor';
+
+import { timelineDuration } from '../../../utils/timeline/previewTimeline';
 
 interface StyleSettingsProps {
   visualSettings: VisualSettings;
@@ -29,6 +31,11 @@ export const StyleSettings: React.FC<StyleSettingsProps> = ({
   updateVisualSettings,
   isExporting = false
 }) => {
+  const changeLoopDuration = (loopDurationMs: number) => {
+    updateVisualSettings({ loopDurationMs });
+    const state = useEditorStore.getState();
+    state.setCurrentTime(Math.max(0, timelineDuration(state) - loopDurationMs));
+  };
   const scrollRef = useRef<HTMLDivElement>(null);
   const [showLeftFade, setShowLeftFade] = useState(false);
   const [showRightFade, setShowRightFade] = useState(false);
@@ -165,11 +172,12 @@ export const StyleSettings: React.FC<StyleSettingsProps> = ({
       <div className="cursor-setting-section">
         <div className="toggle-row">
           <div className="toggle-info">
-            <label className="cursor-setting-label">Hide cursor if not moving</label>
+            <label className="cursor-setting-label" htmlFor="hide-idle-cursor">Hide cursor if not moving</label>
           </div>
           <label className="toggle-switch">
             <input
               type="checkbox"
+              id="hide-idle-cursor"
               checked={visualSettings.hideCursorWhenIdle}
               onChange={(e) => updateVisualSettings({ hideCursorWhenIdle: e.target.checked })}
               disabled={isExporting}
@@ -177,6 +185,24 @@ export const StyleSettings: React.FC<StyleSettingsProps> = ({
             <span className="toggle-slider" />
           </label>
         </div>
+        {visualSettings.hideCursorWhenIdle && (
+          <>
+            <label className="cursor-setting-label" htmlFor="cursor-idle-delay">
+              Hide after · {(visualSettings.idleTimeout / 1000).toFixed(1)} s
+            </label>
+            <div className="slider-with-reset">
+              <input id="cursor-idle-delay" type="range" className="editor-slider"
+                min={500} max={5000} step={100} value={visualSettings.idleTimeout}
+                aria-valuetext={`${visualSettings.idleTimeout / 1000} seconds`}
+                onChange={(event) => updateVisualSettings({ idleTimeout: event.target.valueAsNumber })}
+                disabled={isExporting} />
+              <button className="reset-btn" disabled={isExporting} aria-label="Reset idle delay"
+                onClick={() => updateVisualSettings({ idleTimeout: DEFAULT_VISUAL_SETTINGS.idleTimeout })}>
+                Reset
+              </button>
+            </div>
+          </>
+        )}
       </div>
 
       <div className="cursor-divider" />
@@ -184,7 +210,7 @@ export const StyleSettings: React.FC<StyleSettingsProps> = ({
       <div className="cursor-setting-section">
         <div className="toggle-row">
           <div className="toggle-info">
-            <label className="cursor-setting-label">Loop cursor position</label>
+            <label htmlFor="loop-cursor-position" className="cursor-setting-label">Loop cursor position</label>
             <span className="toggle-description">
               Near the end of the video, cursor will move back to its initial position
             </span>
@@ -192,6 +218,7 @@ export const StyleSettings: React.FC<StyleSettingsProps> = ({
           <label className="toggle-switch">
             <input
               type="checkbox"
+              id="loop-cursor-position"
               checked={visualSettings.loopCursorPosition}
               onChange={(e) => updateVisualSettings({ loopCursorPosition: e.target.checked })}
               disabled={isExporting}
@@ -199,6 +226,23 @@ export const StyleSettings: React.FC<StyleSettingsProps> = ({
             <span className="toggle-slider" />
           </label>
         </div>
+        {visualSettings.loopCursorPosition && (
+          <>
+            <label className="cursor-setting-label" htmlFor="cursor-loop-duration">
+              Return before end · {(visualSettings.loopDurationMs / 1000).toFixed(1)} s
+            </label>
+            <div className="slider-with-reset">
+              <input id="cursor-loop-duration" type="range" className="editor-slider"
+                min={visualSettings.loopDurationMs === 500 ? 500 : 1000} max={4000}
+                step={visualSettings.loopDurationMs === 500 ? 500 : 100} value={visualSettings.loopDurationMs}
+                aria-valuetext={`${visualSettings.loopDurationMs / 1000} seconds`}
+                onChange={(event) => changeLoopDuration(event.target.valueAsNumber)}
+                disabled={isExporting} />
+              <button className="reset-btn" disabled={isExporting} aria-label="Reset loop duration"
+                onClick={() => changeLoopDuration(DEFAULT_VISUAL_SETTINGS.loopDurationMs)}>Reset</button>
+            </div>
+          </>
+        )}
       </div>
 
       <div className="cursor-setting-section">
@@ -240,6 +284,28 @@ export const StyleSettings: React.FC<StyleSettingsProps> = ({
           ))}
         </div>
       </div>
+      {visualSettings.clickEffect === 'ripple' && (
+        <div className="cursor-setting-section">
+          <label className="cursor-setting-label" htmlFor="ripple-width">
+            Ripple size · {Math.round((visualSettings.rippleSize ?? 0.04) * 100)}%
+          </label>
+          <div className="slider-with-reset">
+            <input
+              id="ripple-width"
+              type="range"
+              min="0"
+              max="100"
+              step="1"
+              value={Math.round((visualSettings.rippleSize ?? 0.04) * 100)}
+              onChange={(event) => updateVisualSettings({ rippleSize: event.target.valueAsNumber / 100 })}
+              className="editor-slider"
+              disabled={isExporting}
+            />
+            <button className="reset-btn" disabled={isExporting}
+              onClick={() => updateVisualSettings({ rippleSize: 0.04 })}>Reset</button>
+          </div>
+        </div>
+      )}
     </>
   );
 };

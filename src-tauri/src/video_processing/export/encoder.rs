@@ -61,7 +61,8 @@ pub fn encoder_args(
         }
         args.extend(["-vf".into(), acceleration.encoder_filter(fps)]);
         if matches!(format, "mp4" | "mov") {
-            args.extend(["-movflags".into(), "+faststart".into()]);
+            // Preserve sub-millisecond audio endpoints in the movie edit list.
+            args.extend(["-movflags".into(), "+faststart".into(), "-movie_timescale".into(), "48000".into()]);
         }
     }
     args.extend(build_codec_args(settings, acceleration));

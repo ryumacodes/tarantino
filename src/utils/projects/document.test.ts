@@ -226,3 +226,14 @@ it('round-trips dormant magnifier settings and validates them', () => {
   document.state.zoomAnalysis!.zoom_blocks[0].inactive_loupe!.radius=0;
   expect(()=>parseProjectDocument(document)).toThrow('magnifier bounds');
 });
+
+it('keeps the old half-second return on saved loops and restores custom durations', () => {
+  const document = createProjectDocument(fixture());
+  const settings = document.state.visualSettings;
+  for (const [enabled, duration, expected] of [
+    [true, undefined, 500], [false, undefined, 1000], [true, 3100, 3100],
+  ] as const) {
+    const state = { ...document.state, visualSettings: { ...settings, loopCursorPosition: enabled, loopDurationMs: duration } };
+    expect(parseProjectDocument({ ...document, state }).state.visualSettings.loopDurationMs).toBe(expected);
+  }
+});

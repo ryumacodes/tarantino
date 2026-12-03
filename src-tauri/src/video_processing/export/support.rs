@@ -3,24 +3,24 @@ use std::path::Path;
 use super::super::types::ExportSettings;
 use crate::cursor_renderer::{CursorEvent, SpringConfig, parse_cursor_events};
 
+pub(super) fn report_complete(frames: u64, started: std::time::Instant,
+    progress: Option<&(dyn Fn(super::ProcessingProgress) + Send + Sync)>) {
+    if let Some(progress) = progress {
+        progress(super::ProcessingProgress {
+            current_frame: frames, total_frames: frames, percentage: 100.0,
+            estimated_remaining_ms: Some(0),
+        });
+    }
+    let seconds = started.elapsed().as_secs_f64();
+    println!("=== GPU EXPORT COMPLETE: {} frames in {:.1}s ({:.1} fps) ===",
+        frames, seconds, frames as f64 / seconds);
+}
+
 /// Find the cursor sidecar, including the original recording fallback used by
 /// post-processed media.
 pub(crate) fn resolve_mouse_events_path(input_path: &Path) -> std::path::PathBuf {
     let direct = crate::recording::artifacts::RecordingArtifacts::new(input_path).mouse();
-    if direct.exists() {
-        return direct;
-    }
-
-    let Some(file_name) = input_path.file_name().and_then(|name| name.to_str()) else {
-        return direct;
-    };
-    if !file_name.starts_with("processed_") {
-        return direct;
-    }
-
-    let original = input_path.with_file_name(file_name.replacen("processed_", "", 1));
-    let fallback = crate::recording::artifacts::RecordingArtifacts::new(original).mouse();
-    if fallback.exists() { fallback } else { direct }
+    crate::recording::artifacts::resolve_mouse_sidecar(&direct)
 }
 
 /// Load raw cursor events from sidecar for zoom trajectory simulation.
@@ -350,6 +350,17 @@ mod tests {
                 assert_eq!((state.value, state.velocity), (0.8, 0.0));
             }
         }
+    }
+}
+
+pub(crate) fn camera_activity_for_blocks<'a>(recording: &Path, source: (u32, u32),
+    settings: &ExportSettings, duration: u64, mut blocks: impl Iterator<Item = &'a super::super::types::ZoomBlock>,
+) -> anyhow::Result<super::super::camera_activity::Tracks> {
+    if blocks.any(|block| block.follows_pointer()) {
+        load_camera_activity(&resolve_mouse_events_path(recording), recording, source, settings, duration)
+    } else {
+        super::super::camera_activity::Tracks::prepare(
+            &[], (source.0 as f64, source.1 as f64), source, settings, duration, recording)
     }
 }
 

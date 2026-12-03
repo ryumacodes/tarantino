@@ -9,9 +9,9 @@ use crate::video_processing::{
 pub async fn compute_loupe_trajectory(
     input_path: String,
     duration_ms: u64,
-    settings: ExportSettings,
+    mut settings: ExportSettings,
 ) -> Result<Vec<LoupeTarget>, String> {
-    let blocks = settings.zoom_blocks.clone().unwrap_or_default();
+    let blocks = settings.zoom_blocks.take().unwrap_or_default();
     if duration_ms == 0
         || !blocks
             .iter()
@@ -24,9 +24,9 @@ pub async fn compute_loupe_trajectory(
             settings.source_width.unwrap_or(1920),
             settings.source_height.unwrap_or(1080),
         );
-        let mouse = export::resolve_mouse_events_path(std::path::Path::new(&input_path));
-        let activity=export::load_camera_activity(&mouse,std::path::Path::new(&input_path),
-            source,&settings,duration_ms).map_err(|e|e.to_string())?;
+        let activity = export::camera_activity_for_blocks(std::path::Path::new(&input_path),
+            source, &settings, duration_ms, blocks.iter().filter(|block| block.loupe.is_some()))
+            .map_err(|error| error.to_string())?;
         loupe::prepare::trajectory_with_settings(
             &blocks,
             &[],

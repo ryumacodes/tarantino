@@ -3,6 +3,9 @@ use super::{Detector, Sample, reader::Reader};
 #[test]
 #[ignore = "requires a local recording and hardware access"]
 fn measure_recording_analysis() {
+    if let Some(directory) = std::env::var_os("TARANTINO_HOVER_TEST_CACHE") {
+        super::analysis::set_cache_directory(directory.into());
+    }
     let video = std::path::PathBuf::from(std::env::var("TARANTINO_HOVER_VIDEO").unwrap());
     let sidecar = std::path::PathBuf::from(std::env::var("TARANTINO_HOVER_INPUT").unwrap());
     let size: (u32, u32) = serde_json::from_str(&std::env::var("TARANTINO_HOVER_SIZE").unwrap()).unwrap();
@@ -165,8 +168,14 @@ fn recording_analysis_reuses_results_and_invalidates_changed_input() {
         });
         assert_eq!(cancelled.unwrap_err().to_string(), crate::video_processing::export_control::CANCELLED);
         assert_eq!(calls.get(), 160);
+        let cutoff = 1000.0;
+        let prefix = super::analysis::analyze_through(&case.video, &sidecar, size, Some(cutoff), &|| Ok(())).unwrap();
+        let expected_prefix: Vec<_> = case.expected.iter().copied().filter(|&t| t <= cutoff).collect();
+        assert_eq!(prefix.iter().copied().filter(|&t| t <= cutoff).collect::<Vec<_>>(), expected_prefix);
         let first = super::analysis::analyze(&case.video, &sidecar, size).unwrap();
         assert_eq!(*first, case.expected, "{}", case.name);
+        let shorter = super::analysis::analyze_through(&case.video, &sidecar, size, Some(250.0), &|| Ok(())).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &shorter));
         let again = super::analysis::analyze(&case.video, &sidecar, size).unwrap();
         assert!(std::sync::Arc::ptr_eq(&first, &again));
         let mut inactive = value;
@@ -262,7 +271,7 @@ async fn preview_and_shared_planner_use_detected_hover_constraints() {
         Some(false),
         Some(hover),
         None,
-     None)
+     None,None, None)
     .await
     .unwrap();
     let frames: Vec<Vec<f64>> = serde_json::from_str(&response).unwrap();

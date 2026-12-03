@@ -1,3 +1,4 @@
+import { previewPlaybackStart } from '../../../utils/timeline/playbackStart';
 import { edit, restoreEdit } from '../history';
 import type { EditorState, EditorActions } from '../types';
 
@@ -7,7 +8,9 @@ type GetFn = () => EditorState & EditorActions;
 export const createPlaybackActions = (set: SetFn, get: GetFn) => ({
   setIsPlaying: (isPlaying: boolean) => {
     const state = get();
-    set({ isPlaying, playbackRevision: state.playbackRevision + Number(state.isPlaying !== isPlaying) });
+    const revision = state.playbackRevision + Number(state.isPlaying !== isPlaying);
+    if (isPlaying && !state.isPlaying) previewPlaybackStart.begin(state, revision, performance.now());
+    set({ isPlaying, playbackRevision: revision });
   },
 
   setCurrentTime: (time: number, origin: 'seek' | 'playback' = 'seek') => {

@@ -35,7 +35,7 @@ export const VideoShadow: React.FC<VideoShadowProps> = ({canvasWidth,canvasHeigh
     const contentWidth=outputWidth-2*inset;
     const contentHeight=outputHeight-2*inset;
     const width=inputWidth,height=inputHeight;
-    const x=Math.floor((outputWidth-width)/2),y=Math.floor((outputHeight-height)/2);
+    const x=(outputWidth-width)/2,y=(outputHeight-height)/2;
     worker.postMessage({width:outputWidth,height:outputHeight,
       rect:{x:x+Math.trunc(shadowOffsetX),y:y+Math.trunc(shadowOffsetY),width,height},
       radius:cornerRadius>0?Math.max(1,Math.min(contentWidth,contentHeight)*cornerRadius/200):0,

@@ -1,5 +1,14 @@
 import { expect,it,vi } from 'vitest';
 import { SourceThumbnailCache, type SourceThumbnail } from './sourceThumbnailCache';
+it('keeps distinct frames on opposite sides of a 90 kHz presentation boundary', async () => {
+  const boundary = 1502 / 90;
+  const cache = new SourceThumbnailCache(async times => times.map(time => ({
+    source_time_ms: time, image: time < boundary ? 'previous' : 'next',
+  })));
+  await cache.ensure([boundary - 0.0001, boundary + 0.0001]);
+  expect(cache.get(boundary - 0.0001)).toBe('previous');
+  expect(cache.get(boundary + 0.0001)).toBe('next');
+});
 it('deduplicates concurrent source requests and preserves fractional seek times',async()=>{
   let resolve!:(value:SourceThumbnail[])=>void;
   const loader=vi.fn(()=>new Promise<SourceThumbnail[]>(done=>{resolve=done;}));

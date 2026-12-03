@@ -92,38 +92,8 @@ impl PostProcessor {
 
     /// Get video dimensions using FFprobe
     fn get_video_dimensions(&self, input_path: &Path) -> Result<(u32, u32)> {
-        let output = Command::new(crate::ffmpeg::binary("ffprobe"))
-            .args([
-                "-v",
-                "error",
-                "-select_streams",
-                "v:0",
-                "-show_entries",
-                "stream=width,height",
-                "-of",
-                "csv=s=x:p=0",
-            ])
-            .arg(input_path)
-            .output()?;
-
-        if !output.status.success() {
-            return Err(anyhow::anyhow!("FFprobe failed to get video dimensions"));
-        }
-
-        let dimensions = String::from_utf8_lossy(&output.stdout);
-        let parts: Vec<&str> = dimensions.trim().split('x').collect();
-        if parts.len() != 2 {
-            return Err(anyhow::anyhow!("Invalid dimensions format from FFprobe"));
-        }
-
-        let width: u32 = parts[0]
-            .parse()
-            .map_err(|_| anyhow::anyhow!("Invalid width"))?;
-        let height: u32 = parts[1]
-            .parse()
-            .map_err(|_| anyhow::anyhow!("Invalid height"))?;
-
-        Ok((width, height))
+        let (_, display) = crate::video_processing::display_dimensions::probe(input_path)?;
+        Ok(display)
     }
 
     /// Apply zoom effects using FFmpeg filters.

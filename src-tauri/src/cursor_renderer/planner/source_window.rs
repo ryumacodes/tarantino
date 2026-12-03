@@ -4,22 +4,30 @@ pub(crate) fn select<T: Copy>(
     events: &[T], start: f64, end: f64, looped: bool,
     time: impl Fn(&T) -> f64, with_time: impl Fn(T, f64) -> T,
 ) -> Vec<T> {
-    if !start.is_finite() || !end.is_finite() { return Vec::new(); }
+    timed(events, start, end, looped, time)
+        .map(|(t, event)| with_time(*event, t)).collect()
+}
+
+/// Keep full activity ordering for the opening and loop seed, even when a
+/// consumer only needs a subset such as button presses.
+pub(crate) fn timed<'a, T>(events: &'a [T], start: f64, end: f64, looped: bool,
+    time: impl Fn(&T) -> f64 + 'a,
+) -> impl Iterator<Item = (f64, &'a T)> {
     let first = events.partition_point(|event| time(event) < start);
     let last = events.partition_point(|event| time(event) <= end);
-    let mut selected = if first < last { events[first..last].to_vec() } else { Vec::new() };
-    if selected.is_empty() {
-        let index = match events.get(first) {
-            Some(event) if time(event) == start => first,
-            _ => first.saturating_sub(1),
+    let selected = if !start.is_finite() || !end.is_finite() { &events[..0] }
+        else if first < last { &events[first..last] }
+        else {
+            let index = if events.get(first).is_some_and(|event| time(event) == start) {
+                first
+            } else { first.saturating_sub(1) };
+            events.get(index..=index).unwrap_or_default()
         };
-        selected.extend(events.get(index).copied());
-    }
-    if let (Some(opening), Some(closing)) = (selected.first().copied(), selected.last().copied()) {
-        selected[0] = with_time(opening, start);
-        if looped { selected.push(with_time(opening, time(&closing) + 1.0)); }
-    }
-    selected
+    let closing = selected.first().zip(selected.last()).filter(|_| looped)
+        .map(|(opening, last)| (time(last) + 1.0, opening));
+    selected.iter().enumerate().map(move |(i, event)| {
+        (if i == 0 { start } else { time(event) }, event)
+    }).chain(closing)
 }
 
 #[cfg(test)]

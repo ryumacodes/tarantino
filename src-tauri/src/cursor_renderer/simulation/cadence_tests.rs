@@ -71,10 +71,10 @@ use super::*;
                 let position = (range.start_ms as f64 + i as f64 * 1000.0 / fps as f64) * 120.0 / 1000.0;
                 let lower = position.floor() as usize;
                 let expected = source[lower].interpolate(&source[lower + 1], (position - lower as f64) as f32);
-                assert_eq!(
-                    (frame.x, frame.y, frame.ripple_progress),
-                    (expected.x, expected.y, expected.ripple_progress)
-                );
+                assert_eq!((frame.x, frame.y), (expected.x, expected.y));
+                let age = range.start_ms as f64 + i as f64 * 1000.0 / fps as f64 - 1800.0;
+                let progress = if (0.0..=1000.0).contains(&age) { age / 1000.0 } else { 0.0 };
+                assert!((frame.ripple_progress as f64 - progress).abs() < 1e-6);
             }
         }
     }
@@ -193,7 +193,7 @@ fn loop_return_position_and_tilt_follow_the_same_retained_path() {
 }
 
 #[test]
-fn fractional_output_samples_blend_motion_but_keep_discrete_click_state() {
+fn fractional_output_samples_blend_motion_and_time_clicks_from_the_event() {
     let events = [
         CursorEvent { timestamp_ms: 0, x: 0.1, y: 0.2, is_click: false, is_release: false },
         CursorEvent { timestamp_ms: 250, x: 0.9, y: 0.8, is_click: true, is_release: false },
@@ -208,8 +208,10 @@ fn fractional_output_samples_blend_motion_but_keep_discrete_click_state() {
         let expected = source[lower].interpolate(&source[lower+1], (position-lower as f64) as f32);
         assert!((actual.x-expected.x).abs()<1e-6);
         assert!((actual.y-expected.y).abs()<1e-6);
-        assert_eq!(actual.is_clicking, source[lower].is_clicking);
-        assert_eq!(actual.ripple_progress, source[lower].ripple_progress);
+        let age = index as f64 * 1000.0 / 144.0 - 250.0;
+        assert_eq!(actual.is_clicking > 0.5, (0.0..100.0).contains(&age));
+        let progress = if (0.0..=1000.0).contains(&age) { age / 1000.0 } else { 0.0 };
+        assert!((actual.ripple_progress as f64 - progress).abs() < 1e-6);
     }
 }
 
@@ -252,4 +254,80 @@ fn display_cursor_and_click_share_the_unzoomed_settling_threshold() {
             assert_eq!([a.x,a.y],[b.x,b.y]);
         }
     }
+}
+
+#[test]
+fn click_indicators_follow_the_recorded_point_through_camera_motion() {
+    let event = CursorEvent { timestamp_ms: 0, x: 0.6, y: 0.4, is_click: true, is_release: false };
+    let camera: Vec<_> = (0..120).map(|i| ZoomFrameState {
+        rect: None, scale: 1.0 + i as f64 / 120.0,
+        center_x: 0.5 + i as f64 / 600.0, center_y: 0.5,
+    }).collect();
+    let spring = SpringConfig { tension: 470.0, friction: 70.0, mass: 3.0 };
+    for style in ["circle", "ripple"] {
+        let settings = serde_json::from_value(serde_json::json!({"click_effect":style})).unwrap();
+        let zoom = Some(camera.clone());
+        let frames = simulate_cursor_positions(std::slice::from_ref(&event), &spring, 120.0, 1000, &zoom, &settings);
+        if style == "circle" {
+            assert!((frames[45].circle_hl_progress - 45.0 / 54.0).abs() < 1e-6);
+            assert_eq!(frames[54].circle_hl_progress, 0.0);
+        }
+        for index in [12, 24, 35] {
+            let frame = &frames[index];
+            let (progress, x, y) = if style == "circle" {
+                (frame.circle_hl_progress, frame.circle_hl_x, frame.circle_hl_y)
+            } else {
+                (frame.ripple_progress, frame.ripple_x, frame.ripple_y)
+            };
+            assert!(progress > 0.0);
+            let expected = camera[index].display_position(event.x, event.y);
+            assert!((x as f64 - expected[0]).abs() < 1e-6 && (y as f64 - expected[1]).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn close_presses_take_effect_at_their_own_time_and_position() {
+    let events = [
+        CursorEvent { timestamp_ms: 13, x: 0.2, y: 0.4, is_click: true, is_release: false },
+        CursorEvent { timestamp_ms: 48, x: 0.7, y: 0.9, is_click: true, is_release: false },
+    ];
+    let settings = serde_json::from_value(serde_json::json!({"click_effect":"circle"})).unwrap();
+    let spring = SpringConfig { tension: 470.0, friction: 70.0, mass: 3.0 };
+    let frames = simulate_cursor_positions(&events, &spring, 120.0, 600, &None, &settings);
+    assert_eq!(frames[5].circle_hl_x, 0.2);
+    assert_eq!([frames[6].circle_hl_x, frames[6].circle_hl_y], [0.7, 0.9]);
+    assert!((frames[6].circle_hl_progress - 2.0 / 450.0).abs() < 1e-6);
+    assert_eq!(frames[59].circle_hl_x, 0.7);
+    assert_eq!(frames[60].circle_hl_progress, 0.0);
+}
+
+#[test]
+fn circle_history_keeps_three_recent_presses_and_expires_each_by_age() {
+    let events = [10, 20, 30, 40].map(|time| CursorEvent {
+        timestamp_ms: time, x: time as f64 / 100.0, y: 0.5, is_click: true, is_release: false,
+    });
+    let settings = serde_json::from_value(serde_json::json!({"click_effect":"circle"})).unwrap();
+    let spring = SpringConfig { tension: 470.0, friction: 70.0, mass: 3.0 };
+    let frames = simulate_cursor_positions(&events, &spring, 120.0, 550, &None, &settings);
+    let active = &frames[6];
+    assert_eq!(active.circle_hl_x, 0.4);
+    assert_eq!(active.earlier_clicks.as_deref().unwrap(), &[[20.0, 0.3, 0.5], [30.0, 0.2, 0.5]]);
+    assert_eq!(frames[58].circle_hl_x, 0.4);
+    assert!(frames[58].earlier_clicks.is_none());
+}
+
+#[test]
+fn ripple_keeps_each_press_for_one_second() {
+    let events = [10, 20, 30].map(|time| CursorEvent {
+        timestamp_ms: time, x: time as f64 / 100.0, y: 0.5, is_click: true, is_release: false,
+    });
+    let settings = serde_json::from_value(serde_json::json!({"click_effect":"ripple"})).unwrap();
+    let spring = SpringConfig { tension: 470.0, friction: 70.0, mass: 3.0 };
+    let frames = simulate_cursor_positions(&events, &spring, 100.0, 1100, &None, &settings);
+    assert_eq!(frames[101].earlier_clicks.as_deref().unwrap(), &[[990.0, 0.2, 0.5], [1000.0, 0.1, 0.5]]);
+    assert_eq!(frames[102].earlier_clicks.as_deref().unwrap(), &[[1000.0, 0.2, 0.5], [0.0;3]]);
+    assert_eq!(frames[103].ripple_progress, 1.0);
+    assert!(frames[103].earlier_clicks.is_none());
+    assert_eq!(frames[104].ripple_progress, 0.0);
 }

@@ -109,8 +109,10 @@ export function parseProjectDocument(value: unknown): ProjectDocument {
       check(block.end_time >= block.start_time && block.zoom_factor >= 1, 'zoom range');
     }
   }
+  const loopDuration = state.visualSettings.loopDurationMs ?? (state.visualSettings.loopCursorPosition ? 500 : DEFAULT_VISUAL_SETTINGS.loopDurationMs);
+  check(Number.isInteger(loopDuration) && (loopDuration === 500 || (loopDuration >= 1000 && loopDuration <= 4000)), 'cursor loop duration');
   const saved = Object.fromEntries(keys.map(key => [key, structuredClone(state[key])])) as SavedEditorState;
-  saved.visualSettings = { ...DEFAULT_VISUAL_SETTINGS, ...saved.visualSettings,
+  saved.visualSettings = { ...DEFAULT_VISUAL_SETTINGS, ...saved.visualSettings, loopDurationMs: loopDuration,
     screenMotionStyle: saved.visualSettings.screenMotionStyle,
     cursorMotionStyle: saved.visualSettings.cursorMotionStyle };
   saved.exportSettings = { ...DEFAULT_EXPORT_SETTINGS, ...saved.exportSettings };

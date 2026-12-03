@@ -1,3 +1,4 @@
+import { previewPlaybackStart } from '../../../utils/timeline/playbackStart';
 import { useCameraSilence } from '../../../hooks/useCameraSilence';
 import { useEditGesture } from '../../../hooks/useEditGesture';
 import { snapWebcam } from '../../../utils/camera/snapWebcam';
@@ -48,14 +49,14 @@ export const WebcamPreviewOverlay: React.FC<WebcamPreviewOverlayProps> = ({
   const webcamSrcs = useMemo(() => {
     if (!videoFilePath) return [];
     const dir = videoFilePath.substring(0, videoFilePath.lastIndexOf('/'));
-    let baseName = videoFilePath.split('/').pop()?.replace(/\.[^/.]+$/, '') || '';
-    if (baseName.startsWith('processed_')) {
-      baseName = baseName.replace('processed_', '');
-    }
-    return [
-      convertFileSrc(`${dir}/${baseName}.webcam.mp4`),
-      convertFileSrc(`${dir}/${baseName}.webcam.webm`),
-    ];
+    const stem = videoFilePath.split('/').pop()?.replace(/\.[^/.]+$/, '') || '';
+    const original = stem.replace(/^processed_/, '');
+    const names = original && original !== stem ? [original, stem] : [stem];
+    return names.flatMap(name => [
+      convertFileSrc(`${dir}/${name}.webcam.mp4`),
+      convertFileSrc(`${dir}/${name}.webcam.webm`),
+      convertFileSrc(`${dir}/${name}.sidecar/webcam.webm`),
+    ]);
   }, [videoFilePath]);
   const [srcIndex, setSrcIndex] = useState(0);
   const webcamSrc = webcamSrcs[srcIndex] ?? null;
@@ -73,7 +74,7 @@ export const WebcamPreviewOverlay: React.FC<WebcamPreviewOverlayProps> = ({
     const syncMedia = createMediaSynchronizer(vid, error => console.error('Webcam preview failed:', error));
     const sync = () => {
       const state = useEditorStore.getState();
-      syncMedia(previewSample(state, state.currentTime), state.isPlaying, false, state.playbackRevision);
+      syncMedia(previewSample(state, state.currentTime), state.isPlaying && !previewPlaybackStart.waiting(state.playbackRevision), false, state.playbackRevision);
     };
     return startPreviewMediaSync(sync, [vid]);
   }, [hasSource]);

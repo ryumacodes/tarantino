@@ -1,5 +1,7 @@
 import { temporalCoverageShader } from './temporalCoverage.glsl';
 
+import {rippleField,rippleSampling} from './ripple.glsl';
+
 export const temporalWindowShader = `
 precision highp float;
 precision highp int;
@@ -9,7 +11,12 @@ uniform vec2 outputSize, inputSize, baseCenter, sourceSize;
 uniform vec4 shutterStart, shutterNow;
 uniform float fetchBudget, fetchSpan;
 uniform float cornerRadius, hasNativeMask, shadowEnabled, fixedDisplay;
-out vec4 outputColor;
+layout(location=0) out vec4 outputColor;
+uniform int uCircleCount;
+uniform vec3 uCircles[3];
+uniform vec2 rippleSourceSize;
+uniform float uCircleVideoWidth, uRippleReads;
+const vec2 uCircleTexelsPerPixel=vec2(1.0);
 ${temporalCoverageShader}
 float shutterSamplePhase(vec2 pixel) {
   ivec2 cell=ivec2(pixel);int rank=0;
@@ -37,6 +44,29 @@ vec4 sourceSegment(vec2 uv,vec2 delta,int count) {
     (sourceTransform*vec3(along*vec2(1.0,-1.0),0.0)).xy,
     (sourceTransform*vec3(across*vec2(1.0,-1.0),0.0)).xy);
 }
+vec4 shutterFootage(vec2 uv,vec2 delta,int count) {
+  return count==0 ? sourceColor(uv) : sourceSegment(uv,delta,count);
+}
+#ifdef SHUTTER_RIPPLE
+${rippleField}
+vec4 rippleTap(vec2 uv,vec2 resolution,vec2 delta,int count) {
+  vec4 color=shutterFootage(uv,delta,count);
+  vec2 inset=min(uv,1.0-uv)*sourceSize;
+  vec2 footprint=sourceSize/shutterStart.zw;
+  color.a*=smoothstep(-1.5*max(1.0,max(footprint.x,footprint.y)),0.0,min(inset.x,inset.y));
+  return vec4(color.rgb*color.a,color.a);
+}
+vec4 rippleResult(vec3 encoded,float alpha){return vec4(encoded,alpha);}
+${rippleSampling}
+vec4 sampleShutterFootage(vec2 uv,vec2 delta,int count,vec2 pixel) {
+  vec4 color=shutterFootage(uv,delta,count);
+  return rippleSampleAt(color,uv*rippleSourceSize,uv,rippleSourceSize,floor(pixel),delta,count);
+}
+#else
+vec4 sampleShutterFootage(vec2 uv,vec2 delta,int count,vec2 pixel) {
+  return shutterFootage(uv,delta,count);
+}
+#endif
 int shutterFetchCount(vec2 delta) {
   vec2 texelsPerPixel=sourceSize/shutterStart.zw;
   float pixelsPerTexel=inversesqrt(max(max(texelsPerPixel.x*texelsPerPixel.x,texelsPerPixel.y*texelsPerPixel.y),1e-8));
@@ -55,6 +85,10 @@ vec4 windowShadow(vec2 pixel,vec4 rect) {
   vec4 shadow=texture(shadowTexture,vec2(uv.x,1.0-uv.y));
   return vec4(shadow.rgb*shadow.rgb*shadow.a,shadow.a);
 }
+float maskCoverage(vec2 bottomUv) {
+  if(hasNativeMask<0.5) return 1.0;
+  return texture(maskTexture,(maskTransform*vec3(bottomUv,1.0)).xy).r;
+}
 vec4 displayContent(vec2 pixel) {
   vec2 local=pixel-baseCenter+inputSize*0.5;
   vec4 content=vec4(0.0);
@@ -66,7 +100,7 @@ vec4 displayContent(vec2 pixel) {
     for(int tap=0;tap<16;tap++) {
       if(tap>=count) break;
       vec2 uv=clamp(mix(a,b,(float(tap)+(slow?0.5:shutterSamplePhase(pixel)))/float(count)),vec2(0.0),vec2(1.0));
-      vec4 value=slow?sourceColor(uv):sourceSegment(uv,b-a,count);
+      vec4 value=sampleShutterFootage(uv,b-a,slow?0:count,pixel);
       content+=vec4(value.rgb*value.rgb*value.a,value.a)/float(count);
     }
     float radius=min(cornerRadius,min(inputSize.x,inputSize.y)*0.5);
@@ -74,11 +108,11 @@ vec4 displayContent(vec2 pixel) {
     float distance=length(max(q,vec2(0.0)))-radius;
     float alpha=radius>0.0?1.0-smoothstep(-0.5,0.5,distance):1.0;
     vec2 maskUv=local/inputSize;
-    alpha*=texture(maskTexture,(maskTransform*vec3(maskUv.x,1.0-maskUv.y,1.0)).xy).r;
+    alpha*=maskCoverage(vec2(maskUv.x,1.0-maskUv.y));
     content*=alpha;
   }
   if(content.a>0.0)content.rgb=sqrt(max(content.rgb/content.a,vec3(0.0)))*content.a;
-  if(shadowEnabled>0.5) {
+  if(shadowEnabled>0.5 && content.a!=1.0) {
     vec2 uv=pixel/outputSize;
     vec4 shadow=texture(shadowTexture,vec2(uv.x,1.0-uv.y));
     content+=vec4(shadow.rgb*shadow.a,shadow.a)*(1.0-content.a);
@@ -86,8 +120,7 @@ vec4 displayContent(vec2 pixel) {
   return content;
 }
 void main() {
-  // Native composition uses integer top-left pixel positions.
-  vec2 pixel=vec2(floor(gl_FragCoord.x),outputSize.y-1.0-floor(gl_FragCoord.y));
+  vec2 pixel=vec2(gl_FragCoord.x,outputSize.y-gl_FragCoord.y);
   if(fixedDisplay>0.5){outputColor=displayContent(pixel);return;}
   vec4 before=shutterStart,now=shutterNow;
   vec2 low=min(before.xy-before.zw*0.5,now.xy-now.zw*0.5)-vec2(1.0);
@@ -103,8 +136,8 @@ void main() {
   if(length((uvEnd-uvStart)*before.zw)<1.0) {
     vec4 rect=(before+now)*0.5;
     vec2 uv=clamp((uvStart+uvEnd)*0.5,vec2(0.0),vec2(1.0));
-    vec4 color=sourceColor(uv);
-    float mask=texture(maskTexture,(maskTransform*vec3(uv.x,1.0-uv.y,1.0)).xy).r;
+    vec4 color=sampleShutterFootage(uv,vec2(0.0),0,pixel);
+    float mask=maskCoverage(vec2(uv.x,1.0-uv.y));
     float alpha=color.a*mask*(1.0-smoothstep(-0.5,0.5,windowDistance(pixel,rect)));
     vec4 content=vec4(color.rgb*color.rgb*alpha,alpha);
     if(shadowEnabled>0.5)content+=windowShadow(pixel,rect)*(1.0-content.a);
@@ -127,9 +160,8 @@ void main() {
       for(int tap=0;tap<16;tap++) {
         if(tap>=count) break;
         vec2 uv=clamp(mix(a,b,(float(tap)+shutterSamplePhase(pixel))/float(count)),vec2(0.0),vec2(1.0));
-        vec3 bottomUv=vec3(uv.x,1.0-uv.y,1.0);
-        vec4 color=sourceSegment(uv,b-a,count);
-        float mask=texture(maskTexture,(maskTransform*bottomUv).xy).r;
+        vec4 color=sampleShutterFootage(uv,b-a,count,pixel);
+        float mask=maskCoverage(vec2(uv.x,1.0-uv.y));
         float opacity=color.a*mask;
         content+=vec4(color.rgb*color.rgb*opacity,opacity)/float(count);
       }

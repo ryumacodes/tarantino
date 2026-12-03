@@ -10,11 +10,21 @@ export function cameraFrameIndex(timeMs: number, frameCount: number): number {
   return Math.max(0, Math.min(frameCount - 1, Math.floor(timeMs * CAMERA_SIMULATION_FPS / 1000 + 1e-7)));
 }
 
-export function sampleCameraFrame(frames: readonly CameraFrame[], timeMs: number): CameraFrame {
-  const index = cameraFrameIndex(timeMs, frames.length);
-  const current = frames[index];
+export type CameraFrames = readonly CameraFrame[] | Float64Array;
+
+function cameraFrameAt(frames: CameraFrames, index: number): CameraFrame | undefined {
+  if (!(frames instanceof Float64Array)) return frames[index];
+  const i = index * 7;
+  if (i >= frames.length) return undefined;
+  return [frames[i], frames[i+1], frames[i+2], frames[i+3], frames[i+4], frames[i+5], frames[i+6]];
+}
+
+export function sampleCameraFrame(frames: CameraFrames, timeMs: number): CameraFrame {
+  const count = frames instanceof Float64Array ? frames.length / 7 : frames.length;
+  const index = cameraFrameIndex(timeMs, count);
+  const current = cameraFrameAt(frames, index);
   if (!current) return IDENTITY;
-  const next = frames[index + 1];
+  const next = cameraFrameAt(frames, index + 1);
   if (!next || !Number.isFinite(timeMs) || timeMs <= 0) return current;
   const position = timeMs * CAMERA_SIMULATION_FPS / 1000;
   const fraction = Math.abs(position - Math.round(position)) < 1e-7 ? 0 : position - index;

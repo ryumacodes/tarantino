@@ -69,6 +69,7 @@ pub struct CursorSettings {
     pub always_use_pointer: Option<bool>, // Fix pointer shape while retaining the selected appearance
     pub color: Option<String>, // hex color e.g. "#ffffff"
     pub highlight_color: Option<String>, // hex color for click highlight
+    pub ripple_size: Option<f32>,
     pub ripple_color: Option<String>, // hex color for ripple effect
     pub shadow_intensity: Option<f64>, // 0-100
     // Trail settings
@@ -154,6 +155,12 @@ pub struct ZoomBlock {
     pub centers: Vec<ZoomCenter>,
 }
 
+impl ZoomBlock {
+    pub(crate) fn follows_pointer(&self) -> bool {
+        !self.is_disabled && !self.is_manual && self.kind.as_deref() != Some("typing")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackgroundAudioExport {
     pub path: String,
@@ -163,6 +170,7 @@ pub struct BackgroundAudioExport {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportSettings {
+    pub detail_models: Option<[std::path::PathBuf; 2]>,
     pub mask_overlay: Option<super::mask_export::MaskExport>,
     pub caption_overlay: Option<super::caption_overlay::CaptionOverlay>,
     pub shortcut_overlay: Option<super::shortcut_overlay::ShortcutOverlay>,
@@ -185,6 +193,9 @@ pub struct ExportSettings {
     pub codec: Option<String>,
     // Edited primary-recording clips; absent preserves legacy contiguous exports.
     pub timeline_clips: Option<Vec<super::timeline::EditClip>>,
+    // Exact edited selection inside the integer trim envelope.
+    pub timeline_start_ms: Option<f64>,
+    pub timeline_end_ms: Option<f64>,
     // Trim settings
     pub trim_start: Option<u64>,
     pub trim_end: Option<u64>,

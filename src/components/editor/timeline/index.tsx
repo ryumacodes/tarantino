@@ -201,6 +201,13 @@ const ProfessionalTimeline: React.FC<ProfessionalTimelineProps> = ({
       }
 
       switch (e.key.toLowerCase()) {
+        case 'd':
+          if (selectedBlockId && e.metaKey && !e.altKey && !e.ctrlKey && !e.shiftKey
+            && !(e.target instanceof HTMLElement && e.target.isContentEditable)) {
+            e.preventDefault();
+            if (!isExporting && !e.repeat) useEditorStore.getState().duplicateZoomBlock(selectedBlockId);
+          }
+          break;
         case 'x':
           if (!isExporting && !e.repeat && !e.metaKey && !e.ctrlKey && !e.altKey
             && !(e.target instanceof HTMLElement && e.target.isContentEditable)) {
@@ -333,7 +340,7 @@ const ProfessionalTimeline: React.FC<ProfessionalTimelineProps> = ({
     deleteZoomBlock(blockId);
   };
 
-  const handleAddZoomBlock = () => {
+  const handleAddZoomBlock = (framing: 'manual' | 'automatic') => {
     if (isExporting) return;
     const range = newSourceZoomRange(store, useEditorStore.getState().currentTime);
     if (!range) return;
@@ -355,7 +362,7 @@ const ProfessionalTimeline: React.FC<ProfessionalTimelineProps> = ({
       start_time: range.start_time,
       end_time: range.end_time,
       ...readZoomStyle(),
-      is_manual: true
+      is_manual: framing === 'manual'
     });
     clearSelection();
     setSelectedBlockId(id);

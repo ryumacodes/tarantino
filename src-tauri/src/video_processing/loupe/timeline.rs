@@ -29,10 +29,17 @@ pub struct LoupeTimeline<'a> {
     instant_end_prefix: Vec<f64>,
 }
 
+pub(super) fn validate_range(start_ms: f64, end_ms: f64) -> Result<()> {
+    if !start_ms.is_finite() || !end_ms.is_finite() || start_ms < 0.0 || end_ms <= start_ms {
+        bail!("Magnifier ranges must have positive duration");
+    }
+    Ok(())
+}
+
 impl<'a> LoupeTimeline<'a> {
     pub fn new(ranges: &'a [LoupeRange]) -> Result<Self> {
-        if ranges.iter().any(|range| !range.start_ms.is_finite() || !range.end_ms.is_finite() || range.start_ms < 0.0 || range.end_ms <= range.start_ms) {
-            bail!("Magnifier ranges must have positive duration");
+        for range in ranges {
+            validate_range(range.start_ms, range.end_ms)?;
         }
         let mut starts: Vec<_> = (0..ranges.len()).collect();
         starts.sort_by(|&a,&b| ranges[a].start_ms.total_cmp(&ranges[b].start_ms).then(a.cmp(&b)));

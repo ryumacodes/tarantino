@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import type { CaptureConfig } from './CaptureSettings';
 import type React from 'react';
 import { Window } from '@tauri-apps/api/window';
+import { LogicalPosition } from '@tauri-apps/api/dpi';
 import { Menu, MenuItem } from '@tauri-apps/api/menu';
 
 export type CaptureMode = 'display' | 'window' | 'area' | 'device';
@@ -39,9 +40,10 @@ export const createSelectionItems = <T extends NativeMenuChoice>(
     action: () => onSelect(choice),
   })),
 );
-export const popupNativeMenu = async (items: Awaited<ReturnType<typeof MenuItem.new>>[]) => {
+export const popupNativeMenu = async (items: Awaited<ReturnType<typeof MenuItem.new>>[], anchor?: HTMLElement | null) => {
   const menu = await Menu.new({ items });
-  await menu.popup();
+  const bounds = anchor?.getBoundingClientRect();
+  await menu.popup(bounds ? new LogicalPosition(bounds.left, bounds.bottom) : undefined);
 };
 export const handleCaptureBarDrag = async (event: React.MouseEvent) => {
   const target = event.target as HTMLElement;

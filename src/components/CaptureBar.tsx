@@ -2,9 +2,10 @@ import React, { useState, useEffect, useRef } from 'react'; import { invoke } fr
 import { Window } from '@tauri-apps/api/window';
 import { listen } from '@tauri-apps/api/event';
 import { MenuItem } from '@tauri-apps/api/menu';
-import DisplayPicker, { type Display } from './DisplayPicker';
+import type { Display } from './DisplayPicker';
 import DeviceCaptureButton from './DeviceCaptureButton';
 import type { CaptureConfig } from './CaptureSettings';
+import { useCapturePanelWindow } from '../hooks/useCapturePanelWindow';
 import CaptureSettingsPanel from './CaptureSettingsPanel';
 import { RecordingCountdown } from './RecordingCountdown';
 import { useRecordingCountdown } from '../hooks/useRecordingCountdown';
@@ -23,8 +24,9 @@ const CaptureBar: React.FC = () => {
   const [cameraEnabled, setCameraEnabled] = useState(false);
   const [micEnabled, setMicEnabled] = useState(false);
   const [systemAudioEnabled, setSystemAudioEnabled] = useState(false);
-  const [showSettings, setShowSettings] = useState(false);
-  const [showDisplayPicker, setShowDisplayPicker] = useState(false);
+  const [panel, setPanel] = useState<'settings' | 'shortcuts' | 'notes' | null>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  useCapturePanelWindow(panelRef, panel !== null);
   const [displays, setDisplays] = useState<Display[]>([]);
   const [windows, setWindows] = useState<CaptureWindowInfo[]>([]);
   const [windowsLoading, setWindowsLoading] = useState(true);
@@ -38,8 +40,6 @@ const CaptureBar: React.FC = () => {
   const [selectedMicDevice, setSelectedMicDevice] = useState<string | null>(null);
   const [selectedSystemAudioDevice, setSelectedSystemAudioDevice] = useState<string | null>(null);
   const [webcamShape, setWebcamShape] = useState<WebcamShape>('circle');
-  const [showShortcuts, setShowShortcuts] = useState(false);
-  const [showSpeakerNotes, setShowSpeakerNotes] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [recordingCapabilities, setRecordingCapabilities] = useState<RecordingCapabilities | null>(
     isLinuxRuntime ? null : optimisticNativeCapabilities,
@@ -47,6 +47,7 @@ const CaptureBar: React.FC = () => {
   const [showPointerConsent, setShowPointerConsent] = useState(false);
   const [checkingRecordingSupport, setCheckingRecordingSupport] = useState(false);
   const [captureConfig, setCaptureConfig] = useState<CaptureConfig>(initialCaptureConfig);
+  const displayButton = useRef<HTMLButtonElement>(null);
   const windowRefreshRef = useRef<Promise<CaptureWindowInfo[]> | null>(null);
   const startInFlightRef = useRef(false);
   const stopInFlightRef = useRef(false);
@@ -170,18 +171,31 @@ const CaptureBar: React.FC = () => {
     const backendMode = mode === 'display' ? 'desktop' : mode;
     await invoke('capture_set_mode', { mode: backendMode });
 
-    if (mode === 'display' && displays.length > 0) {
+    if (mode === 'display') {
       setSelectedWindow(null);
-      await selectDisplay(displays[0].id);
     } else if (mode === 'window') {
       if (!selectedWindow) showWindowMenu();
     }
   };
 
-  const selectDisplay = async (id: string) => {
-    const display = displays.find(d => d.id === id);
-    setSelectedDisplay(display ?? null);
-    await invoke('capture_select_display', { id });
+  const chooseDisplay = async () => {
+    if (isStarting || isRecording) return;
+    await handleModeChange('display');
+    if (recordingCapabilities?.usesSystemSourcePicker) return;
+
+    const available = await invoke<Display[]>('get_displays');
+    setDisplays(available);
+    const current = available.find(display => display.id === selectedDisplay?.id);
+    const select = async (display: Display) => {
+      await invoke('capture_select_display', { id: display.id });
+      setSelectedDisplay(display);
+    };
+    if (!current) setSelectedDisplay(null);
+    const items = await createSelectionItems(available, current?.id ?? null,
+      display => { void select(display).catch(error => failRecording(String(error))); },
+      display => `${display.name} — ${display.width}×${display.height}`);
+    if (!items.length) items.push(await MenuItem.new({ text: 'No displays available', enabled: false }));
+    await popupNativeMenu(items, displayButton.current);
   };
 
   const selectWindow = async (id: string) => { setSelectedWindow(id); await invoke('capture_select_window', { id }); };
@@ -389,7 +403,7 @@ const CaptureBar: React.FC = () => {
       if (targetType === 'desktop') await invoke('capture_select_display', { id: targetId });
       else if (targetType === 'window') await invoke('capture_select_window', { id: targetId });
       else await invoke('capture_select_device', { id: targetId });
-      setShowSettings(false);
+      setPanel(null);
       if (!await countdown.start()) { setRecordingState('idle'); return; }
       await invoke('record_start_new', { targetType, targetId,
         quality: 'High', frameRate: captureConfig.fps,
@@ -452,15 +466,15 @@ const CaptureBar: React.FC = () => {
   const handleRecord = async () => { if (isRecording) await finishRecordingNow(); else await startRecordingNow(); };
 
   useCaptureShortcuts({
-    isRecording, isStarting, showShortcuts, showSpeakerNotes,
-    onChooseDisplay: async () => { await handleModeChange('display'); setShowDisplayPicker(true); },
-    onChooseWindow: async () => { if (captureMode === 'window') await showWindowMenu(); else await handleModeChange('window'); },
-    onShowCaptureControls: () => { setShowSettings(false); setShowShortcuts(false); setShowSpeakerNotes(false); },
-    onOpenSettings: () => setShowSettings(true), onOpenShortcuts: () => setShowShortcuts(true),
-    onToggleShortcuts: () => setShowShortcuts((open) => !open),
-    onCloseShortcuts: () => setShowShortcuts(false),
-    onToggleSpeakerNotes: () => setShowSpeakerNotes((open) => !open),
-    onCloseSpeakerNotes: () => setShowSpeakerNotes(false),
+    isRecording, isStarting, showShortcuts: panel === 'shortcuts', showSpeakerNotes: panel === 'notes',
+    onChooseDisplay: async () => { setPanel(null); await chooseDisplay(); },
+    onChooseWindow: async () => { setPanel(null); if (captureMode === 'window') await showWindowMenu(); else await handleModeChange('window'); },
+    onShowCaptureControls: () => setPanel(null),
+    onOpenSettings: () => setPanel('settings'), onOpenShortcuts: () => setPanel('shortcuts'),
+    onToggleShortcuts: () => setPanel(current => current === 'shortcuts' ? null : 'shortcuts'),
+    onCloseShortcuts: () => setPanel(null),
+    onToggleSpeakerNotes: () => setPanel(current => current === 'notes' ? null : 'notes'),
+    onCloseSpeakerNotes: () => setPanel(null),
     onFinishRecording: finishRecordingNow,
     onStartRecording: startRecordingNow,
     onRestartRecording: restartRecordingNow,
@@ -495,7 +509,7 @@ const CaptureBar: React.FC = () => {
       {!recordingAvailable && recordingCapabilities ? (
         <button
           className="capture-bar__runtime-warning"
-          onClick={() => setShowSettings(true)}
+          onClick={() => setPanel('settings')}
           title={recordingCapabilities.unavailableReason ?? 'Recording is unavailable'}
         >
           <AlertTriangle size={16} />
@@ -505,13 +519,8 @@ const CaptureBar: React.FC = () => {
         <button
           className={cn('capture-bar__mode', { active: captureMode === 'display' })}
           disabled={displays.length === 0 || isStarting || isRecording}
-          onClick={() => {
-            if (isStarting || isRecording) return;
-            handleModeChange('display');
-            if (!recordingCapabilities?.usesSystemSourcePicker) {
-              setShowDisplayPicker(!showDisplayPicker);
-            }
-          }}
+          ref={displayButton}
+          onClick={() => { void chooseDisplay().catch(error => failRecording(String(error))); }}
           onMouseEnter={async () => {
             if (isStarting || isRecording) return;
             if (selectedDisplay && recordingCapabilities?.displayPreviewAvailable) {
@@ -624,7 +633,7 @@ const CaptureBar: React.FC = () => {
 
       <button
         className="capture-bar__settings"
-        onClick={() => setShowSettings(!showSettings)}
+        onClick={() => setPanel(panel === 'settings' ? null : 'settings')}
         title="Settings"
       >
         <Settings size={16} />
@@ -638,37 +647,26 @@ const CaptureBar: React.FC = () => {
         <X size={16} />
       </button>
       
-      {showDisplayPicker && captureMode === 'display' && (
-        <div className="capture-bar__dropdown">
-          <DisplayPicker
-            compact
-            selectedId={selectedDisplay?.id}
-            onSelect={(display) => {
-              setSelectedDisplay(display ?? null);
-              selectDisplay(display.id);
-              setShowDisplayPicker(false);
-            }}
-          />
+      {panel && (
+        <div ref={panelRef} className={cn('capture-bar__dropdown capture-bar__panel', {
+          'capture-bar__panel--utility': panel !== 'settings',
+        })} onMouseDown={event => event.stopPropagation()}>
+          <div>
+            {panel === 'settings' ? (
+              <CaptureSettingsPanel
+                recordingCapabilities={recordingCapabilities}
+                checkingRecordingSupport={checkingRecordingSupport}
+                checkRecordingSupport={checkRecordingSupport}
+                captureConfig={captureConfig}
+                setCaptureConfig={setCaptureConfig}
+                selectedDisplay={selectedDisplay}
+              />
+            ) : (
+              <CaptureShortcutOverlays panel={panel} onClose={() => setPanel(null)} />
+            )}
+          </div>
         </div>
       )}
-      
-      {showSettings && (
-        <CaptureSettingsPanel
-          recordingCapabilities={recordingCapabilities}
-          checkingRecordingSupport={checkingRecordingSupport}
-          checkRecordingSupport={checkRecordingSupport}
-          captureConfig={captureConfig}
-          setCaptureConfig={setCaptureConfig}
-          selectedDisplay={selectedDisplay}
-        />
-      )}
-
-      <CaptureShortcutOverlays
-        showShortcuts={showShortcuts}
-        showSpeakerNotes={showSpeakerNotes}
-        onCloseShortcuts={() => setShowShortcuts(false)}
-        onCloseSpeakerNotes={() => setShowSpeakerNotes(false)}
-      />
       {showPointerConsent && (
         <PointerCaptureConsent
           onEnable={() => {

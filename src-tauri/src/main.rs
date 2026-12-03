@@ -168,7 +168,14 @@ async fn run() {
         std::process::exit(1);
     }
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.on_page_load(|webview, load| {
+        if load.event() == tauri::webview::PageLoadEvent::Started && webview.label() == "editor" {
+            video_processing::preview_movie::release_document_previews(&mut webview.resources_table());
+        }
+    });
+    builder
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 commands::export_jobs::cancel_for_window(window.label());
@@ -247,6 +254,10 @@ async fn run() {
             commands::video::get_video_info,
             commands::video::get_video_output_directory,
             commands::video::get_video_metadata,
+            video_processing::presentation::get_video_preview_presentation,
+            video_processing::presentation::get_video_picture_boundaries,
+            commands::video::packet_window::get_video_packet_window,
+            commands::video::audio_page::get_edited_audio_page,
             commands::video::extract_video_thumbnails,
             commands::video::thumbnail_samples::extract_timeline_thumbnail_samples,
             commands::video::paused_frame::extract_paused_video_frame,
@@ -263,6 +274,7 @@ async fn run() {
             commands::cursor_preview_jobs::cancel_cursor_preview,
             commands::video::cursor_images::load_cursor_images,
             commands::motion::compute_zoom_trajectory,
+            commands::motion::read_zoom_preview,
             commands::loupe::compute_loupe_trajectory,
             commands::camera_opacity::compute_camera_opacity,
             commands::projects::save_project,
@@ -296,6 +308,10 @@ async fn run() {
         ])
         .setup(|app| {
             app_menu::install(app.handle())?;
+            #[cfg(target_os = "macos")]
+            if let Ok(directory) = app.path().app_cache_dir() {
+                cursor_renderer::hover::analysis::set_cache_directory(directory);
+            }
             #[cfg(target_os = "macos")]
             input::install_cursor_images(app.handle(), app.state::<Arc<UnifiedAppState>>().get_mouse_tracker());
             #[cfg(target_os = "macos")]

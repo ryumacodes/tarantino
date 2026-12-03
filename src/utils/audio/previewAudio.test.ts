@@ -112,16 +112,17 @@ it('multiplies independent clip levels by project gains and retains them after s
     { element: {} as HTMLAudioElement, kind: 'system' },
   ], settings, context as unknown as AudioContext);
   graph.setClipVolumes(0.25, 1);
-  expect(gains[0].gain.setTargetAtTime.mock.lastCall[0]).toBe(2.5);
-  expect(gains[1].gain.setTargetAtTime.mock.lastCall[0]).toBeCloseTo(0.501187, 5);
+  expect(gains[0].gain.setValueAtTime).toHaveBeenLastCalledWith(2.5, context.currentTime);
+  expect(gains[1].gain.setValueAtTime).toHaveBeenCalledTimes(1);
+  expect(gains[0].gain.setTargetAtTime).not.toHaveBeenCalled();
   graph.update({ ...settings, micGain: 0, systemMuted: true });
   expect(gains[0].gain.setTargetAtTime.mock.lastCall[0]).toBe(0.25);
   expect(gains[1].gain.setTargetAtTime.mock.lastCall[0]).toBe(0);
-  const count = gains[0].gain.setTargetAtTime.mock.calls.length;
+  const count = gains[0].gain.setValueAtTime.mock.calls.length;
   graph.setClipVolumes(0.25, 1);
-  expect(gains[0].gain.setTargetAtTime).toHaveBeenCalledTimes(count);
+  expect(gains[0].gain.setValueAtTime).toHaveBeenCalledTimes(count);
   graph.setClipVolumes(0, 1);
-  expect(gains[0].gain.setTargetAtTime.mock.lastCall[0]).toBe(0);
+  expect(gains[0].gain.setValueAtTime).toHaveBeenLastCalledWith(0, context.currentTime);
   graph.dispose();
 });
 
@@ -139,5 +140,44 @@ it('preview mute silences both channels and restores the latest project and clip
   graph.setMuted(false);
   expect(gains.map(g => g.gain.setTargetAtTime.mock.lastCall[0])).toEqual([0.25, 0]);
   expect(context.createMediaElementSource).toHaveBeenCalledTimes(2);
+  graph.dispose();
+});
+
+it('plays direct channels with independent clip gain, project gain and preview mute', async () => {
+  const { context } = fixture();
+  const mic = { volume: 1 } as HTMLAudioElement;
+  const system = { volume: 1 } as HTMLAudioElement;
+  const graph = createPreviewAudio([
+    { element: mic, kind: 'microphone', direct: true },
+    { element: system, kind: 'system', direct: true },
+  ], { ...settings, micGain: -6, systemGain: 0 }, context as unknown as AudioContext);
+  graph.setClipVolumes(1, 0.25);
+  expect(mic.volume).toBeCloseTo(0.501187, 5);
+  expect(system.volume).toBe(0.25);
+  graph.setMuted(true);
+  expect([mic.volume, system.volume]).toEqual([0, 0]);
+  graph.update({ ...settings, micGain: 0, systemMuted: true });
+  graph.setMuted(false);
+  expect([mic.volume, system.volume]).toEqual([1, 0]);
+  await graph.setPlaying(true);
+  expect(context.createMediaElementSource).not.toHaveBeenCalled();
+  expect(context.resume).not.toHaveBeenCalled();
+  graph.dispose();
+  expect(context.close).toHaveBeenCalledTimes(1);
+});
+
+it('keeps the system channel direct when the microphone needs processing', async () => {
+  const { context, gains } = fixture();
+  const mic = { addEventListener: vi.fn(), removeEventListener: vi.fn() } as unknown as HTMLAudioElement;
+  const system = { volume: 1 } as HTMLAudioElement;
+  const graph = createPreviewAudio([
+    { element: mic, kind: 'microphone' },
+    { element: system, kind: 'system', direct: true },
+  ], { ...settings, noiseGate: true }, context as unknown as AudioContext);
+  await graph.setPlaying(true);
+  expect(context.createMediaElementSource.mock.calls).toEqual([[mic]]);
+  expect(context.audioWorklet.addModule).toHaveBeenCalledTimes(1);
+  expect(gains[0].gain.setValueAtTime).toHaveBeenCalledWith(10, 1);
+  expect(system.volume).toBeCloseTo(0.501187, 5);
   graph.dispose();
 });

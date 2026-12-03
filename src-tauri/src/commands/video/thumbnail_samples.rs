@@ -36,28 +36,19 @@ pub async fn extract_timeline_thumbnail_samples(
         .map_err(|error| error.to_string())?;
     let mut samples = Vec::with_capacity(source_times_ms.len());
     for time in source_times_ms {
-        let time = (time * 1000.0).round() / 1000.0;
-        let mut command = Command::new(crate::ffmpeg::binary("ffmpeg"));
-        command.kill_on_drop(true).args([
-            "-v", "error", "-hwaccel", "none", "-ss", &format!("{:.6}", time / 1000.0),
-            "-i", &video_path, "-an", "-sn", "-frames:v", "1", "-vf",
-            &format!("scale={}:-2:flags=fast_bilinear", thumbnail_width.clamp(32, 640)),
-            "-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-q:v", "3", "-f", "image2pipe", "pipe:1",
-        ]);
-        let output = tokio::time::timeout(Duration::from_secs(15), command.output()).await
-            .map_err(|_| "Thumbnail decoding timed out".to_string())?
-            .map_err(|error| format!("Could not start thumbnail decoder: {error}"))?;
-        if !output.status.success() {
-            return Err(format!("Thumbnail decoding failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
-        }
-        let bytes = output.stdout;
+        let width = thumbnail_width.clamp(32, 640);
         #[cfg(target_os = "macos")]
-        let bytes = if bytes.is_empty() {
+        let native = {
             let path = video_path.clone();
-            tokio::task::spawn_blocking(move ||
-                super::native_frame::extract(&path, time, thumbnail_width.clamp(32, 640), false))
-                .await.map_err(|error| error.to_string())??
-        } else { bytes };
+            tokio::task::spawn_blocking(move || super::native_frame::extract(&path, time, width, false))
+                .await.map_err(|error| error.to_string())?.ok()
+        };
+        #[cfg(not(target_os = "macos"))]
+        let native: Option<Vec<u8>> = None;
+        let bytes = match native {
+            Some(bytes) => bytes,
+            None => ffmpeg_thumbnail(&video_path, time, width).await?,
+        };
         if !bytes.starts_with(&[0xff, 0xd8]) || !bytes.ends_with(&[0xff, 0xd9]) {
             return Err(format!("No thumbnail frame at source time {time} ms"));
         }
@@ -67,6 +58,23 @@ pub async fn extract_timeline_thumbnail_samples(
         });
     }
     Ok(samples)
+}
+
+async fn ffmpeg_thumbnail(video_path: &str, time: f64, width: u32) -> Result<Vec<u8>, String> {
+    let mut command = Command::new(crate::ffmpeg::binary("ffmpeg"));
+    command.kill_on_drop(true).args([
+        "-v", "error", "-hwaccel", "none", "-ss", &format!("{:.6}", time / 1000.0),
+        "-i", video_path, "-an", "-sn", "-frames:v", "1", "-vf",
+        &format!("scale={width}:-2:flags=fast_bilinear"),
+        "-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-q:v", "3", "-f", "image2pipe", "pipe:1",
+    ]);
+    let output = tokio::time::timeout(Duration::from_secs(15), command.output()).await
+        .map_err(|_| "Thumbnail decoding timed out".to_string())?
+        .map_err(|error| format!("Could not start thumbnail decoder: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("Thumbnail decoding failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    Ok(output.stdout)
 }
 
 #[cfg(test)]

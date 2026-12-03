@@ -1,3 +1,5 @@
+import { readCursorTrajectory } from '../../../utils/motion/readCursorTrajectory';
+import { cursorPreviewRanges, type CursorPreviewRange } from '../../../utils/motion/cursorPreviewRanges';
 import { CursorPreviewJob } from '../../../utils/motion/cursorPreviewJob';
 import { loadCursorPreview } from '../../../utils/motion/cursorPreviewLoad';
 import { isMacRuntime } from '../../../utils/platform';
@@ -7,11 +9,10 @@ import type {RecordedCursorData} from '../../../utils/motion/recordedCursor';
 import {CursorTile} from './CursorTile';
 import {loupeNoise} from './loupeNoise';
 import {cursorTrailSamples} from '../../../utils/motion/cursorTrail';
-import {previewCameraPose} from '../../../utils/motion/previewCamera';
-import { exportTimeline } from '../../../utils/timeline/exportTimeline';
+import {cursorScreenUV, previewCameraPose, type PreviewCameraPose} from '../../../utils/motion/previewCamera';
 import {cursorShutter,cursorOutputScale,type PreviewCameraMotion} from '../../../utils/motion/cursorShutter';
 import { previewSample } from '../../../utils/timeline/previewTimeline';
-import React, { useMemo, useRef, useEffect, useState } from 'react';
+import React, { useMemo, useRef, useEffect } from 'react';
 import { useFrame, useThree } from '@react-three/fiber';
 import { Effect, BlendFunction } from 'postprocessing';
 import * as THREE from 'three';
@@ -21,18 +22,11 @@ import { CAMERA_SIMULATION_FPS, sampleCameraFrame } from '../../../utils/motion/
 import { resolveCursorSpring } from '../../../utils/motion/cursorStyle';
 import { cursorFragmentShader } from './shaders/cursor.glsl';
 
-import { sampleCursorFrame, cursorSegmentIndex } from '../../../utils/motion/cursorSampling';
+import { recentCursorClicks, sampleCursorFrame, cursorSegmentIndex } from '../../../utils/motion/cursorSampling';
 
 interface TrailPosition {
   x: number;
   y: number;
-}
-
-interface TrajectoryClock {
-  outputTime: boolean;
-  originMs: number;
-  segments?: number[][];
-  entryTimes?: number[];
 }
 
 function parseColor(hex: string): { r: number; g: number; b: number } {
@@ -48,6 +42,26 @@ function parseColor(hex: string): { r: number; g: number; b: number } {
 }
 
 export class CursorEffectImpl extends Effect {
+  readonly shutterRipple={
+    clicks:Array.from({length:3},()=>new THREE.Vector3()),count:0,
+    videoWidth:1,sourceSize:new THREE.Vector2(1,1),size:0.04,
+  };
+
+  get hasRipple() {
+    return this.uniforms.get('uClickEffect')!.value === 2 && this.uniforms.get('uCircleCount')!.value > 0;
+  }
+
+  markFootageRipple() {
+    this.uniforms.get('uFootageRipple')!.value=true;
+  }
+
+  setRippleSurface(left:number,bottom:number,right:number,top:number,mask:THREE.Texture|null) {
+    this.uniforms.get('uFootageRipple')!.value = false;
+    this.uniforms.get('uRippleBounds')!.value.set(left,bottom,right,top);
+    this.uniforms.get('uRippleMask')!.value=mask;
+    this.uniforms.get('uRippleMaskChannel')!.value=mask ? 1 : 0;
+  }
+
   private tile:CursorTile|null=null;
   private recorded:RecordedCursor|null=null;
   setRecorded(data:RecordedCursorData|null) {
@@ -83,7 +97,7 @@ export class CursorEffectImpl extends Effect {
   override dispose() {this.recorded?.dispose();this.tile?.dispose();this.noise?.dispose();super.dispose();}
 
   constructor() {
-    const trailDefault = new Array(30).fill(null).map(() => new THREE.Vector4(0, 0, 0, 0));
+    const trailDefault = Array.from({ length: 30 }, () => new THREE.Vector2());
 
     super('CursorEffect', cursorFragmentShader, {
       blendFunction: BlendFunction.NORMAL,
@@ -99,6 +113,7 @@ export class CursorEffectImpl extends Effect {
         ['uCursorX', new THREE.Uniform(0.0)],
         ['uCursorY', new THREE.Uniform(0.0)],
         ['uCursorScale', new THREE.Uniform(3.0)],
+        ['uCursorPressAmount', new THREE.Uniform(0.0)],
         ['uCursorOpacity', new THREE.Uniform(0.0)],
         ['uCursorFadeBlur',new THREE.Uniform(0)],
         ['uCursorTile',new THREE.Uniform(null)],
@@ -115,19 +130,21 @@ export class CursorEffectImpl extends Effect {
         ['uHighlightColorR', new THREE.Uniform(1.0)],
         ['uHighlightColorG', new THREE.Uniform(0.42)],
         ['uHighlightColorB', new THREE.Uniform(0.42)],
-        ['uRippleColorR', new THREE.Uniform(0.39)],
-        ['uRippleColorG', new THREE.Uniform(0.71)],
-        ['uRippleColorB', new THREE.Uniform(1.0)],
         ['uShadowIntensity', new THREE.Uniform(30.0)],
-        ['uRippleProgress', new THREE.Uniform(0.0)],
-        ['uRippleX', new THREE.Uniform(0.0)],
-        ['uRippleY', new THREE.Uniform(0.0)],
-        ['uCircleHlProgress', new THREE.Uniform(0.0)],
-        ['uCircleHlX', new THREE.Uniform(0.0)],
-        ['uCircleHlY', new THREE.Uniform(0.0)],
+        ['uCircleTexelsPerPixel', new THREE.Uniform(new THREE.Vector2(1, 1))],
+        ['uCircleVideoWidth', new THREE.Uniform(0.0)],
+        ['uCircleCount', new THREE.Uniform(0)],
+        ['uRippleMask', new THREE.Uniform(null)],
+        ['uRippleMaskChannel', new THREE.Uniform(0)],
+        ['uRippleBounds', new THREE.Uniform(new THREE.Vector4(0, 0, 1, 1))],
+        ['uRippleSize', new THREE.Uniform(0.04)],
+        ['uFootageRipple', new THREE.Uniform(false)],
+        ['uRippleReads', new THREE.Uniform(4)],
+        ['uCircles', new THREE.Uniform(Array.from({ length: 3 }, () => new THREE.Vector3()))],
         ['uTrailEnabled', new THREE.Uniform(0.0)],
         ['uTrailCount', new THREE.Uniform(0.0)],
         ['uTrailOpacity', new THREE.Uniform(0.5)],
+        ['uTrailBounds', new THREE.Uniform(new THREE.Vector4())],
         ['uTrailPoints', new THREE.Uniform(trailDefault)],
         ['uResolutionX', new THREE.Uniform(1920.0)],
         ['uResolutionY', new THREE.Uniform(1080.0)],
@@ -149,6 +166,8 @@ interface CursorEffectProps {
   videoHeight: number;
   visible: boolean;
   videoTransformRef: React.MutableRefObject<{
+    timelineTime?: number;
+    sample?: ReturnType<typeof previewSample>;
     scale: number;
     scaleY?: number;
     offsetX: number;
@@ -205,50 +224,44 @@ export const CursorEffect: React.FC<CursorEffectProps> = ({
   const stopCursorAtEnd = useEditorStore((state) => state.visualSettings.stopCursorAtEnd);
   const stopCursorDuration = useEditorStore((state) => state.visualSettings.stopCursorDuration);
   const cursorShakeThreshold = useEditorStore(state => state.visualSettings.removeCursorShakes ? state.visualSettings.shakesThreshold : 0);
+  const loopDurationMs = useEditorStore((state) => state.visualSettings.loopDurationMs);
   const loopCursorPosition = useEditorStore((state) => state.visualSettings.loopCursorPosition);
 
   const cursorMotionStyle = useEditorStore(state => state.visualSettings.cursorMotionStyle);
   const cursorSpeedPreset = useEditorStore(state => state.visualSettings.cursorSpeedPreset);
   const spring = resolveCursorSpring({ cursorMotionStyle, cursorSpeedPreset });
 
-  const trajectoryContext = useMemo(() => ({
+  const paths = useMemo(() => cursorPreviewRanges({ clips: timelineClips, tracks: timelineTracks,
+    trimStart, trimEnd, duration: trajectoryDuration, videoFilePath: recordingPath }), [
     sidecarPath, recordingPath, videoWidth, videoHeight, sourceCrop,
     timelineClips, timelineTracks, trimStart, trimEnd, trajectoryDuration,
-  }), [sidecarPath, recordingPath, videoWidth, videoHeight, sourceCrop,
-    timelineClips, timelineTracks, trimStart, trimEnd, trajectoryDuration]);
-  const [trajectoryResult, setTrajectoryResult] = useState<{
-    context: typeof trajectoryContext; frames: number[][]; clock: TrajectoryClock; complete: boolean;
-  } | null>(null);
-  const trajectory = trajectoryResult?.context === trajectoryContext ? trajectoryResult.frames : null;
+  ]);
   const trajectoryQueue = useMemo(() => new LatestTaskQueue<void>(), []);
   const trailHistory = useRef<TrailPosition[]>([]);
-  const priorTrajectory=useRef<number[][]|null>(null);
 
   useEffect(() => {
     let cancelled = false;
-    const job = new CursorPreviewJob(
-      () => invoke<string>('begin_cursor_preview'),
-      jobId => invoke<void>('cancel_cursor_preview', {jobId}),
-    );
-    const load = async () => {
-      if (!sidecarPath) return;
-
+    const cleanups: Array<() => void> = [];
+    const load = async ({ edit, paths: target }: CursorPreviewRange, rangeIndex: number) => {
+      if (cancelled || !sidecarPath || trajectoryDuration <= 0) return;
+      let decoder = new AbortController();
+      const job = new CursorPreviewJob(
+        () => invoke<string>('begin_cursor_preview', { additionalRange: rangeIndex > 0 }),
+        jobId => invoke<void>('cancel_cursor_preview', {jobId}),
+      );
+      cleanups.push(() => {
+        decoder.abort();
+        void job.cancel().catch(error => console.error('Could not cancel cursor preview', error));
+      });
       try {
-        const store = useEditorStore.getState();
-        const duration = store.duration || 0;
-        if (duration <= 0) return;
-
-        const timeline=exportTimeline(store);
-        const edit=timeline.timeline_clips && store.videoFilePath ? {
-          recordingPath:store.videoFilePath,clips:timeline.timeline_clips,
-          trimStart:timeline.trim_start,trimEnd:timeline.trim_end,
-        }:null;
+        const duration = trajectoryDuration;
         const request = {
           mouseJsonPath: sidecarPath,
+          includeClicks: true,
           hover: recordingPath ? { recordingPath, enabled: isMacRuntime && followHover } : null,
           alwaysUsePointer,
           optimizeCursorTypes,
-          durationMs: duration,
+          durationMs: Math.ceil(duration),
           fps: CAMERA_SIMULATION_FPS,
           videoWidth: videoWidth,
           videoHeight: videoHeight,
@@ -257,7 +270,7 @@ export const CursorEffect: React.FC<CursorEffectProps> = ({
           idleTimeout,
           stopCursorAtEnd,
           stopCursorDuration,
-          loopCursorPosition,
+          loopCursorPosition, loopDurationMs,
           shakeThreshold: cursorShakeThreshold,
           sourceCrop: sourceCrop ?? null,
           springTension: spring.tension,
@@ -265,49 +278,44 @@ export const CursorEffect: React.FC<CursorEffectProps> = ({
           springMass: spring.mass,
           rotation:cursorRotation,rotateWhileMoving,rotationIntensity,rotationMode,edit,
         };
-        const publish = (result: string, complete: boolean) => {
-          const parsed=JSON.parse(result) as number[][]|{frames:number[][];outputTime:boolean;originMs:number;segments?:number[][]};
-          const clock: TrajectoryClock = Array.isArray(parsed)?{outputTime:false,originMs:0}:parsed;
-          const frames=Array.isArray(parsed)?parsed:parsed.frames;
-          const spans=clock.segments??[[0,frames.length*1000/CAMERA_SIMULATION_FPS]];
-          clock.entryTimes=spans.map(([start,end])=>{
-            const last=Math.min(frames.length,Math.ceil(end*CAMERA_SIMULATION_FPS/1000));
-            for(let i=Math.ceil(start*CAMERA_SIMULATION_FPS/1000);i<last;i++) {
-              if(frames[i][2]>.01)return start+Math.floor((i*1000/CAMERA_SIMULATION_FPS-start)*CAMERA_SIMULATION_FPS/1000+1e-7)*1000/CAMERA_SIMULATION_FPS;
-            }
-            return Infinity;
-          });
-          setTrajectoryResult({context: trajectoryContext, frames, clock, complete});
-        };
-        await trajectoryQueue.run(() => job.run(previewJobId => {
+        await job.run(previewJobId => {
           const currentTime = () => {
             const live = useEditorStore.getState();
-            return edit ? live.currentTime - edit.trimStart
+            return edit ? live.currentTime - (edit.timelineStartMs ?? edit.trimStart)
               : previewSample(live, live.currentTime).sourceTime ?? 0;
           };
-          const outputDuration = edit ? edit.trimEnd - edit.trimStart : duration;
+          const outputDuration = edit ? (edit.timelineEndMs ?? edit.trimEnd) - (edit.timelineStartMs ?? edit.trimStart) : duration;
           return loadCursorPreview(outputDuration, currentTime,
-            previewUntilMs => invoke<string>('compute_cursor_trajectory', {...request, previewUntilMs, previewJobId}),
-            publish, () => cancelled, {
+            async previewUntilMs => {
+              const { signal } = decoder;
+              const data = await invoke<string>('compute_cursor_trajectory', { ...request, previewUntilMs, previewJobId });
+              return readCursorTrajectory(data, signal);
+            },
+            (result, complete) => {
+              target.publish(result, complete);
+              invalidate(2);
+            }, () => cancelled, {
               subscribe: listener => useEditorStore.subscribe((state, previous) => {
                 if (state.playbackRevision !== previous.playbackRevision && state.currentTime !== previous.currentTime) listener();
               }),
               restart: async () => {
+                decoder.abort();
+                decoder = new AbortController();
                 const replacement = await job.replace();
                 if (replacement !== null) previewJobId = replacement;
               },
             });
-        }));
+        });
       } catch (error) {
         if (!cancelled) console.error('[CursorEffect] Failed to compute cursor trajectory:', error);
       }
     };
 
-    load();
+    void trajectoryQueue.run(async () => { await Promise.all(paths.ranges.map(load)); });
     return () => {
       cancelled = true;
       trajectoryQueue.clearPending();
-      void job.cancel().catch(error => console.error('Could not cancel cursor preview', error));
+      cleanups.forEach(stop => stop());
     };
   }, [
     sidecarPath,trajectoryDuration,timelineClips,timelineTracks,trimStart,trimEnd,recordingPath,
@@ -318,42 +326,31 @@ export const CursorEffect: React.FC<CursorEffectProps> = ({
     idleTimeout,
     stopCursorAtEnd,
     stopCursorDuration,
-    loopCursorPosition,
+    loopCursorPosition, loopDurationMs,
     cursorShakeThreshold, sourceCrop,
     spring.tension, spring.friction, spring.mass,cursorRotation,rotateWhileMoving,rotationIntensity,rotationMode,
-    trajectoryContext, trajectoryQueue,
+    paths, trajectoryQueue, invalidate,
   ]);
 
   useFrame(() => {
     effect.uniforms.get('uCursorTemporalEnabled')!.value=0;
     effect.selectRecorded(null,false);
-    if (!visible || !trajectory || trajectory.length === 0) {
-      trailHistory.current=[];priorTrajectory.current=null;
-      for (const name of ['uCursorOpacity', 'uRippleProgress', 'uCircleHlProgress', 'uTrailCount']) {
-        const uniform = effect.uniforms.get(name);
-        if (uniform) uniform.value = 0;
-      }
-      return;
-    }
-
     const store = useEditorStore.getState();
     const vs = store.visualSettings;
-    // The editor synchronizes this value to the media clock every animation
-    // frame. Using one clock keeps cursor sampling, timeline, zoom, and export
-    // on identical millisecond timestamps.
-    const sample = previewSample(store, store.currentTime);
-    const clock=trajectoryResult!.clock;
-    const currentTime=clock.outputTime?store.currentTime-clock.originMs:sample.sourceTime;
-    if (currentTime===null || ((clock.outputTime || !trajectoryResult!.complete) && (currentTime<0 || currentTime*CAMERA_SIMULATION_FPS/1000>=trajectory.length))
-      || sample.sourceTime === null || sample.hideCursor || vs.hideCursor) {
-      trailHistory.current=[];priorTrajectory.current=null;
-      for (const name of ['uCursorOpacity', 'uRippleProgress', 'uCircleHlProgress', 'uTrailCount']) {
+    const timelineTime = videoTransformRef.current.timelineTime ?? store.currentTime;
+    const sample = videoTransformRef.current.sample ?? previewSample(store, timelineTime);
+    const cursor = visible && !vs.hideCursor && !sample.hideCursor && sample.sourceTime !== null
+      ? paths.at(timelineTime, sample.sourceTime) : null;
+    if (!cursor || sample.sourceTime === null) {
+      trailHistory.current=[];
+      for (const name of ['uCursorOpacity', 'uCircleCount', 'uTrailCount']) {
         const uniform = effect.uniforms.get(name);
         if (uniform) uniform.value = 0;
       }
       return;
     }
 
+    const { path: { frames: trajectory, clock }, time: currentTime } = cursor;
     const frame = sampleCursorFrame(trajectory, currentTime, clock.outputTime ? clock.segments : undefined);
     effect.selectRecorded(sample.sourceTime,true);
     const cursorX = frame[0];
@@ -367,16 +364,7 @@ export const CursorEffect: React.FC<CursorEffectProps> = ({
     const effectiveCursorStyle = vs.cursorStyle;
 
     const transform = videoTransformRef.current;
-    const toScreenUV = (normX: number, normY: number) => {
-      const lx = normX - 0.5;
-      const ly = 0.5 - normY;
-      const wx = lx * transform.planeWidth * transform.scale + transform.offsetX;
-      const wy = ly * transform.planeHeight * (transform.scaleY??transform.scale) + transform.offsetY;
-      return {
-        u: 0.5 + wx / transform.viewportWidth,
-        v: 0.5 + wy / transform.viewportHeight,
-      };
-    };
+    const toScreenUV = (x: number, y: number) => cursorScreenUV(x, y, transform, transform);
 
     const { u: screenU, v: screenV } = toScreenUV(cursorX, cursorY);
 
@@ -390,22 +378,20 @@ export const CursorEffect: React.FC<CursorEffectProps> = ({
       const segmentIndex=clock.outputTime && clock.segments ? cursorSegmentIndex(clock.segments,currentTime) : 0;
       const segmentStart=clock.segments?.[segmentIndex]?.[0]??0;
       trailHistory.current=cursorTrailSamples(trajectory,currentTime,segmentStart,vs.cursorTrailLength,clock.entryTimes?.[segmentIndex]??Infinity).map(point=>{
-        let pose=transform;
-        if(store.captureMode!=='window') {
-          const sourceTime=clock.outputTime?previewSample(store,point.time+clock.originMs).sourceTime:point.time;
-          const camera=sampleCameraFrame(cameraMotionRef.current?.frames??[],sourceTime??0);
-          pose={...transform,...previewCameraPose(camera[0],camera[1],camera[2],false,transform.planeWidth,transform.planeHeight)};
+        let camera: Pick<PreviewCameraPose, 'scale' | 'scaleY' | 'offsetX' | 'offsetY'> = transform;
+        if (store.captureMode !== 'window') {
+          const sourceTime = clock.outputTime ? previewSample(store, point.time + clock.originMs).sourceTime : point.time;
+          const [scale, x, y] = sampleCameraFrame(cameraMotionRef.current?.frames ?? [], sourceTime ?? 0);
+          camera = previewCameraPose(scale, x, y, false, transform.planeWidth, transform.planeHeight);
         }
-        return {x:0.5+((point.frame[0]-.5)*pose.planeWidth*pose.scale+pose.offsetX)/pose.viewportWidth,
-          y:0.5+((.5-point.frame[1])*pose.planeHeight*(pose.scaleY??pose.scale)+pose.offsetY)/pose.viewportHeight};
+        const {u, v} = cursorScreenUV(point.frame[0], point.frame[1], camera, transform);
+        return {x: u, y: v};
       });
     } else {
       trailHistory.current = [];
     }
 
-    const { u: rippleScreenX, v: rippleScreenY } = rippleProgress > 0.001
-      ? toScreenUV(rippleNormX, rippleNormY)
-      : { u: 0, v: 0 };
+
 
     const styleMap: Record<string, number> = { pointer: 0, circle: 1, filled: 2, outline: 3, dotted: 4 };
     const styleVal = styleMap[effectiveCursorStyle] ?? 0;
@@ -413,9 +399,8 @@ export const CursorEffect: React.FC<CursorEffectProps> = ({
     const clickEffectMap: Record<string, number> = { none: 0, circle: 1, ripple: 2 };
     const clickEffectVal = clickEffectMap[vs.clickEffect] ?? 2;
 
-    const cursorCol = parseColor(isClicking ? vs.cursorHighlightColor : vs.cursorColor);
+    const cursorCol = parseColor(vs.cursorColor);
     const hlCol = parseColor(vs.cursorHighlightColor);
-    const rippleCol = parseColor(vs.cursorRippleColor);
 
     const resX = drawingSize.x;
     const resY = drawingSize.y;
@@ -423,7 +408,8 @@ export const CursorEffect: React.FC<CursorEffectProps> = ({
     const u = effect.uniforms;
     u.get('uCursorX')!.value = screenU;
     u.get('uCursorY')!.value = screenV;
-    u.get('uCursorScale')!.value = adjustedCursorScale * (1 - (frame[9] ?? 0));
+    u.get('uCursorScale')!.value = adjustedCursorScale;
+    u.get('uCursorPressAmount')!.value = frame[9] ?? 0;
     u.get('uCursorOpacity')!.value = opacity;
     u.get('uCursorFadeBlur')!.value = Math.max(0, frame[8]??0)*densityScale;
     u.get('uCursorRotation')!.value = frame[7] ?? 0;
@@ -436,27 +422,47 @@ export const CursorEffect: React.FC<CursorEffectProps> = ({
     u.get('uHighlightColorR')!.value = hlCol.r;
     u.get('uHighlightColorG')!.value = hlCol.g;
     u.get('uHighlightColorB')!.value = hlCol.b;
-    u.get('uRippleColorR')!.value = rippleCol.r;
-    u.get('uRippleColorG')!.value = rippleCol.g;
-    u.get('uRippleColorB')!.value = rippleCol.b;
     u.get('uShadowIntensity')!.value = vs.cursorShadowIntensity;
     // Route animation data to the correct effect uniforms
-    if (clickEffectVal === 1) {
-      // Circle: use ripple animation data for circle highlight
-      u.get('uRippleProgress')!.value = 0;
-      u.get('uRippleX')!.value = 0;
-      u.get('uRippleY')!.value = 0;
-      u.get('uCircleHlProgress')!.value = rippleProgress;
-      u.get('uCircleHlX')!.value = rippleScreenX;
-      u.get('uCircleHlY')!.value = rippleScreenY;
+    if (clickEffectVal !== 0) {
+      const lifetime = clickEffectVal === 1 ? 450 : 1000;
+      u.get('uRippleSize')!.value = Math.max(0, Math.min(1, vs.rippleSize ?? 0.04));
+      u.get('uRippleReads')!.value = store.isPlaying ? 4 : 32;
+      const sourceWidth = store.videoWidth || videoWidth;
+      const sourceHeight = store.videoHeight || videoHeight;
+      const projectedWidth = resX * transform.planeWidth * transform.scale / transform.viewportWidth;
+      const projectedHeight = resY * transform.planeHeight * (transform.scaleY ?? transform.scale) / transform.viewportHeight;
+      u.get('uCircleVideoWidth')!.value = sourceWidth;
+      u.get('uCircleTexelsPerPixel')!.value.set(
+        sourceWidth * (sourceCrop?.width ?? 1) / projectedWidth,
+        sourceHeight * (sourceCrop?.height ?? 1) / projectedHeight,
+      );
+      const circles = u.get('uCircles')!.value as THREE.Vector3[];
+      let count = 0;
+      const add = (progress: number, x: number, y: number) => {
+        effect.shutterRipple.clicks[count].set(progress,x,y);
+        const point = toScreenUV(x, y);
+        circles[count++].set(progress, point.u, point.v);
+      };
+      if (clock.clicks) {
+        for (const click of recentCursorClicks(clock.clicks, sample.sourceTime, lifetime)) {
+          add(click.progress, click.x, click.y);
+        }
+      } else {
+        for (const offset of [13, 10]) {
+          const age = frame[offset];
+          if (age > 0 && age < lifetime) add(age / lifetime, frame[offset + 1], frame[offset + 2]);
+        }
+        const progress = rippleProgress * 1000 / lifetime;
+        if (progress > 0 && progress < 1) add(progress, rippleNormX, rippleNormY);
+      }
+      effect.shutterRipple.count=count;
+      effect.shutterRipple.sourceSize.set(sourceWidth*(sourceCrop?.width??1),sourceHeight*(sourceCrop?.height??1));
+      effect.shutterRipple.videoWidth=sourceWidth;
+      effect.shutterRipple.size=u.get('uRippleSize')!.value;
+      u.get('uCircleCount')!.value = count;
     } else {
-      // Ripple or None
-      u.get('uRippleProgress')!.value = rippleProgress;
-      u.get('uRippleX')!.value = rippleScreenX;
-      u.get('uRippleY')!.value = rippleScreenY;
-      u.get('uCircleHlProgress')!.value = 0;
-      u.get('uCircleHlX')!.value = 0;
-      u.get('uCircleHlY')!.value = 0;
+      u.get('uCircleCount')!.value = 0;
     }
     u.get('uTrailEnabled')!.value = vs.cursorTrailEnabled ? 1.0 : 0.0;
     u.get('uTrailCount')!.value = trailHistory.current.length;
@@ -467,9 +473,10 @@ export const CursorEffect: React.FC<CursorEffectProps> = ({
     u.get('uResolutionY')!.value = resY;
     u.get('uCursorStageHeightRatio')!.value=outputSize.height*densityScale/resY;
     const camera=cameraMotionRef.current;
-    if(camera && camera.timelineTime===store.currentTime && camera.revision===store.playbackRevision
-      && camera.beforeSourceTime!==null && priorTrajectory.current===trajectory) {
-      const priorTime=clock.outputTime?store.currentTime-clock.originMs-1000/camera.fps:camera.beforeSourceTime;
+    const needsCursorShutter = vs.motionBlurEnabled && (vs.motionBlurCursorIntensity > 0 || store.captureMode === 'window');
+    if(needsCursorShutter && camera && camera.timelineTime===timelineTime && camera.revision===store.playbackRevision
+      && camera.beforeSourceTime!==null) {
+      const priorTime=clock.outputTime?timelineTime-clock.originMs-1000/camera.fps:camera.beforeSourceTime;
       const prior=sampleCursorFrame(trajectory,Math.max(0,priorTime),clock.outputTime?clock.segments:undefined);
       const shutter=cursorShutter(frame,prior,camera,{width:resX,height:resY,
         viewportWidth:transform.viewportWidth,viewportHeight:transform.viewportHeight,
@@ -483,21 +490,23 @@ export const CursorEffect: React.FC<CursorEffectProps> = ({
       u.get('uCursorClipBefore')!.value.fromArray(shutter.clipBefore);
       u.get('uCursorClipNow')!.value.fromArray(shutter.clipNow);
     }
-    priorTrajectory.current=opacity>.01?trajectory:null;
 
 
-    // Trail points
-    const trailUniform = u.get('uTrailPoints')!.value as THREE.Vector4[];
-    for (let i = 0; i < 30; i++) {
-      if (i < trailHistory.current.length) {
-        const tp = trailHistory.current[i];
-        const progress = i / trailHistory.current.length;
-        trailUniform[i].set(tp.x, tp.y, progress * vs.cursorTrailOpacity * opacity, (2 + progress * 4) * adjustedCursorScale);
-      } else {
-        trailUniform[i].set(0, 0, 0, 0);
+    const trail = trailHistory.current;
+    if (trail.length) {
+      const points = u.get('uTrailPoints')!.value as THREE.Vector2[];
+      let minX = trail[0].x, maxX = minX, minY = trail[0].y, maxY = minY;
+      for (let i = 0; i < trail.length; i++) {
+        const { x, y } = trail[i];
+        points[i].set(x, y);
+        minX = Math.min(minX, x);
+        maxX = Math.max(maxX, x);
+        minY = Math.min(minY, y);
+        maxY = Math.max(maxY, y);
       }
+      u.get('uTrailBounds')!.value.set(minX, minY, maxX, maxY);
     }
-  });
+  }, -0.625); // Publish click state before the temporal footage pass.
 
   return <primitive object={effect} />;
 };

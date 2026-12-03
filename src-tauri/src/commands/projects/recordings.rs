@@ -44,7 +44,8 @@ fn discover(projects: &Path, recordings: &Path) -> Result<Vec<RecordingSummary>,
             path:path.to_string_lossy().into_owned(), title:format!("Recording {stamp}"),
             modified_ms:metadata.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0,|d|d.as_millis() as u64),
             has_microphone:nonempty(artifacts.microphone()), has_system_audio:nonempty(artifacts.system_audio()),
-            has_webcam:nonempty(artifacts.webcam_mp4()) || nonempty(artifacts.webcam_webm()),
+            has_webcam:nonempty(artifacts.webcam_mp4()) || nonempty(artifacts.webcam_webm())
+                || nonempty(artifacts.legacy_webcam_dir().join("webcam.webm")),
         });
     }
     found.sort_by_key(|r| std::cmp::Reverse(r.modified_ms));
@@ -81,6 +82,10 @@ mod tests {
         assert!(found[0].path.ends_with("recording_20261027_020000.mp4"));
         assert!(found[0].has_microphone && found[0].has_webcam);
         assert!(!found[0].has_system_audio);
+        let old_camera = recordings.join("recording_20261027_020000.sidecar");
+        fs::create_dir(&old_camera).unwrap();
+        fs::rename(recordings.join("recording_20261027_020000.webcam.mp4"), old_camera.join("webcam.webm")).unwrap();
+        assert!(discover(&projects,&recordings).unwrap()[0].has_webcam);
         assert!(discover(&projects,&root.join("missing")).unwrap().is_empty());
         fs::remove_dir_all(root).unwrap();
     }

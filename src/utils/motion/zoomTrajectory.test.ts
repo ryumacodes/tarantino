@@ -80,3 +80,16 @@ it('interpolates display camera geometry before deriving its crop center', () =>
   expect(frame[2]).toBeCloseTo(2 / 3, 12);
   frame.slice(3).forEach((value, index) => expect(value).toBeCloseTo([-.5, -.5, 1.5, 1.5][index], 12));
 });
+
+it('samples the packed native camera path identically at zoom boundaries and between frames', () => {
+  const rows: [number, number, number, number, number, number, number][] = [
+    [1, .5, .5, 0, 0, 0, 0],
+    [1.25, .42, .44, -.11, .03, 1.25, 1.2],
+    [1.6, .38, .41, -.23, -.02, 1.6, 1.5],
+  ];
+  const packed = new Float64Array(rows.flat());
+  for (const ms of [-1, 0, .1, 1000 / 120, 12, 100, NaN]) {
+    expect(sampleCameraFrame(packed, ms)).toEqual(sampleCameraFrame(rows, ms));
+  }
+  expect(sampleCameraFrame(new Float64Array(), 0)).toEqual([1, .5, .5]);
+});

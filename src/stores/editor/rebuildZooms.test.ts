@@ -17,6 +17,17 @@ it('preserves manual edits and automatic coverage on both sides',()=>{
  expect(result.zoom_blocks[1]).toBe(manual);
  expect(new Set(result.zoom_blocks.map(b=>b.id)).size).toBe(3);
 });
+it('retains brief click ranges and applies the typing minimum to split ranges', () => {
+ const manual = block('manual', 500, 1000, true);
+ const result = mergeRebuiltZooms(analysis([
+   block('legacy-click', 100, 166),
+   {...block('typing', 200, 1600), kind: 'typing'},
+   {...block('click', 2000, 2431), kind: 'click'},
+ ]), analysis([manual]));
+ expect(result.zoom_blocks.map(b => [b.start_time, b.end_time])).toEqual([
+   [100, 166], [500, 1000], [1000, 1600], [2000, 2431],
+ ]);
+});
 it('applies one undoable edit without saving shared analysis',async()=>{
  const original=analysis([block('old',0,2000)]);
  useEditorStore.setState({zoomAnalysis:original});
@@ -40,4 +51,53 @@ it('does not overwrite edits or another project when analysis finishes late',asy
   else await expect(pending).rejects.toThrow('Zooms changed');
   expect(useEditorStore.getState().zoomAnalysis).toEqual(edited);
  }
+});
+
+it('restores click defaults over manual and typing ranges in a single undo step', async () => {
+  const original = analysis([block('manual',100,600,true), {...block('typing',1000,4000),kind:'typing'}]);
+  useEditorStore.setState({zoomAnalysis:original,selectedBlockId:'manual'});
+  const defaults = analysis([block('default',700,3500)]);
+  vi.mocked(invoke).mockResolvedValue(defaults);
+  expect(await useEditorStore.getState().regenerateZooms('restoreDefaults')).toBe(true);
+  expect(invoke).toHaveBeenCalledWith('regenerate_auto_zoom_data',{videoPath:'/a.mp4',clickRangesOnly:true});
+  expect(useEditorStore.getState().zoomAnalysis).toEqual(defaults);
+  expect(useEditorStore.getState().selectedBlockId).toBeNull();
+  useEditorStore.getState().undo();
+  expect(useEditorStore.getState().zoomAnalysis).toEqual(original);
+});
+
+it('toggles mixed zoom ranges together and preserves the previous mix for Undo', () => {
+  const original = analysis([
+    block('legacy', 100, 600, true),
+    {...block('typing', 1000, 4000), kind: 'typing', is_disabled: true},
+  ]);
+  useEditorStore.setState({zoomAnalysis: original, selectedBlockId: 'legacy'});
+  const store = useEditorStore.getState;
+  store().setAllZoomsDisabled(true);
+  expect(store().selectedBlockId).toBe('legacy');
+  expect(store().zoomAnalysis?.zoom_blocks.map(b => b.is_disabled)).toEqual([true, true]);
+  store().setAllZoomsDisabled(true);
+  store().undo();
+  expect(store().zoomAnalysis).toEqual(original);
+  store().setAllZoomsDisabled(false);
+  expect(store().zoomAnalysis?.zoom_blocks.every(b => !b.is_disabled)).toBe(true);
+  store().undo();
+  expect(store().zoomAnalysis).toEqual(original);
+});
+
+it('removes enabled and disabled ranges in one edit and clears their selection', () => {
+  const original = analysis([
+    block('manual', 100, 600, true),
+    {...block('typing', 1000, 4000), kind: 'typing', is_disabled: true},
+  ]);
+  useEditorStore.setState({zoomAnalysis: original, selectedBlockId: 'manual'});
+  const store = useEditorStore.getState;
+  store().removeAllZoomRanges();
+  expect(store().zoomAnalysis).toEqual({...original, zoom_blocks: []});
+  expect(store().selectedBlockId).toBeNull();
+  store().removeAllZoomRanges();
+  store().undo();
+  expect(store().zoomAnalysis).toEqual(original);
+  store().redo();
+  expect(store().zoomAnalysis?.zoom_blocks).toEqual([]);
 });

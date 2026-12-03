@@ -144,6 +144,7 @@ export const DEFAULT_VISUAL_SETTINGS: VisualSettings = {
   // Cursor customization defaults
   cursorColor: '#ffffff',
   cursorHighlightColor: '#ff6b6b',
+  rippleSize: 0.04,
   cursorRippleColor: '#64b4ff',
   cursorShadowIntensity: 30,
   cursorTrailEnabled: false,
@@ -156,6 +157,7 @@ export const DEFAULT_VISUAL_SETTINGS: VisualSettings = {
   followHover: true,
   hideCursor: false,
   loopCursorPosition: false,
+  loopDurationMs: 1000,
   // Click effects
   clickEffect: 'none',
   // Cursor rotation

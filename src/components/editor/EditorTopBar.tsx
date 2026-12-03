@@ -118,7 +118,7 @@ const EditorTopBar: React.FC<EditorTopBarProps> = ({
       <div className="top-bar-right">
         <HistoryControls disabled={isExporting} />
         <ProjectControls disabled={isExporting} />
-        {isExporting && <button className="editor-btn" onClick={onCancelExport}
+        {isExporting && <button className="editor-btn cancel-export-button" onClick={onCancelExport}
           disabled={!canCancelExport || isCancellingExport}>
           {isCancellingExport ? 'Cancelling…' : 'Cancel export'}
         </button>}

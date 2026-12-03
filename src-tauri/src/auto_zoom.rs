@@ -31,6 +31,17 @@ impl Default for ZoomConfig {
     }
 }
 
+const CLICK_RANGE_MERGE_GAP_MS: u64 = 2500;
+
+impl ZoomConfig {
+    fn click_range_end(&self, timestamp: u64, duration: f64) -> Option<u64> {
+        ((timestamp as f64) < duration - 1000.0).then(|| {
+            timestamp.saturating_add(self.zoom_duration.saturating_sub(300))
+                .min((duration as u64).saturating_sub(800))
+        })
+    }
+}
+
 /// A re-center point within a zoom block (when user clicks a new location while zoomed)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ZoomCenter<T = u64> {
@@ -141,32 +152,12 @@ impl ZoomProcessor {
         }
 
         // Both button edges contribute to automatic range timing.
-        let click_events = self.extract_click_events(session);
-        println!(
-            "🖱️ [ZOOM] Extracted {} button events",
-            click_events.len()
-        );
-
-        // Log first few clicks for debugging
-        for (i, event) in click_events.iter().take(5).enumerate() {
-            println!(
-                "   Click {}: time={}ms, pos=({:.1}, {:.1})",
-                i, event.base.timestamp, event.base.x, event.base.y
-            );
-        }
-        if click_events.len() > 5 {
-            println!("   ... and {} more clicks", click_events.len() - 5);
-        }
-
-        // Create zoom blocks for clicks.
-        let mut zoom_blocks = self.create_zoom_blocks(&click_events, session)?;
-        println!(
-            "✅ [ZOOM] Created {} zoom blocks from {} clicks",
-            zoom_blocks.len(),
-            click_events.len()
-        );
-
-        drag_zoom::extend_drag_zooms(&mut zoom_blocks, session);
+        let duration = session.end_time.unwrap_or(session.start_time) - session.start_time;
+        let mut analysis = self.click_ranges(session, duration as f64, |event| {
+            point_in_capture(event.base.x, event.base.y, &session.metadata)
+        });
+        let zoom_blocks = &mut analysis.zoom_blocks;
+        drag_zoom::extend_drag_zooms(zoom_blocks, session, &self.config);
 
         // Detect typing sessions and create additional zoom blocks
         let typing_config = TypingZoomConfig::default();
@@ -197,61 +188,45 @@ impl ZoomProcessor {
 
         let session_duration = session.end_time.unwrap_or(session.start_time) - session.start_time;
         // Re-validate after merging click + typing blocks (handles overlaps)
-        validate_zoom_blocks(&mut zoom_blocks, session_duration);
+        validate_zoom_blocks(zoom_blocks, session_duration);
         println!(
             "📊 [ZOOM] Final: {} zoom blocks, session duration: {}ms",
             zoom_blocks.len(),
             session_duration
         );
 
-        Ok(ZoomAnalysis {
-            zoom_blocks,
-            total_clicks: click_events.iter().filter(|event| matches!(event.base.event_type,
-                crate::input::MouseEventType::ButtonPress { .. })).count(),
-            session_duration,
-            config: self.config.clone(),
-        })
+        Ok(analysis)
     }
 
-    /// Extract button events within the captured content.
-    fn extract_click_events(&self, session: &CaptureSession) -> Vec<EnhancedMouseEvent> {
-        session
-            .mouse_events
-            .iter()
-            .filter(|event| {
-                matches!(
-                    event.base.event_type,
-                    crate::input::MouseEventType::ButtonPress { .. }
-                        | crate::input::MouseEventType::ButtonRelease { .. }
-                )
-            })
-            .filter(|event| point_in_capture(event.base.x, event.base.y, &session.metadata))
-            .cloned()
-            .collect()
+    pub(crate) fn default_click_ranges(&self, session: &CaptureSession, duration: f64) -> ZoomAnalysis {
+        // Restore uses the timestamps of all stored button edges, including
+        // events outside the window that can extend or join two ranges.
+        self.click_ranges(session, duration, |_| true)
     }
 
-    /// Create zoom blocks for clicks.
-    /// Consecutive clicks that fall within an active zoom are MERGED into one
-    /// continuous block with multiple re-center points — no zoom-out between them.
-    fn create_zoom_blocks(
+    fn click_ranges(
         &self,
-        click_events: &[EnhancedMouseEvent],
         session: &CaptureSession,
-    ) -> Result<Vec<ZoomBlock>> {
+        duration: f64,
+        include: impl Fn(&EnhancedMouseEvent) -> bool,
+    ) -> ZoomAnalysis {
+        use crate::input::MouseEventType::{ButtonPress, ButtonRelease};
+        let click_events = session.mouse_events.iter().filter(|event| {
+            matches!(event.base.event_type, ButtonPress { .. } | ButtonRelease { .. }) && include(event)
+        });
+        let mut total_clicks = 0;
         let mut zoom_blocks: Vec<ZoomBlock> = Vec::new();
         let mut last_zoom_time: Option<u64> = None;
 
         let lead_duration = 300u64;
-        let hold_duration = self.config.zoom_duration.saturating_sub(lead_duration);
         let session_duration = session.end_time.unwrap_or(session.start_time) - session.start_time;
 
-        for (i, event) in click_events.iter().enumerate() {
-            if event.base.timestamp >= session_duration.saturating_sub(1000) {
+        for (i, event) in click_events.enumerate() {
+            total_clicks += usize::from(matches!(event.base.event_type, ButtonPress { .. }));
+            let Some(end_time) = self.config.click_range_end(event.base.timestamp, duration) else {
                 continue;
-            }
+            };
             let start_time = event.base.timestamp.saturating_sub(lead_duration).max(1);
-            let end_time = event.base.timestamp.saturating_add(hold_duration)
-                .min(session_duration.saturating_sub(800));
             // Skip clicks that are too close in time to the previous zoom
             if last_zoom_time.is_some_and(|previous| {
                 event.base.timestamp.saturating_sub(previous) < self.config.min_click_spacing
@@ -265,7 +240,7 @@ impl ZoomProcessor {
             // Check if this click falls within (or near) the previous block's active range.
             // If so, merge it into that block instead of creating a new one.
             let merged = if let Some(prev_block) = zoom_blocks.last_mut() {
-                if start_time <= prev_block.end_time.saturating_add(2500) {
+                if start_time <= prev_block.end_time.saturating_add(CLICK_RANGE_MERGE_GAP_MS) {
                     // Merge: add a re-center point and extend the block
                     prev_block.centers.push(ZoomCenter {
                         x: norm_x,
@@ -312,7 +287,7 @@ impl ZoomProcessor {
         }
 
         validate_zoom_blocks(&mut zoom_blocks, session_duration);
-        Ok(zoom_blocks)
+        ZoomAnalysis { zoom_blocks, total_clicks, session_duration, config: self.config.clone() }
     }
 
     /// Normalize screen coordinates to 0-1 range

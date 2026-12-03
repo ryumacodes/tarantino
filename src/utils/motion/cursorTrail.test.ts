@@ -22,6 +22,7 @@ describe('cursor trail simulation clock',()=>{
     const sample=cursorTrailSamples(frames,508.3334,500.1,15,500.1);
     expect(sample).toHaveLength(1);
     expect(sample[0].frame).toBe(frames[61]);
+    expect(sample[0].time).toBeCloseTo(61 * 1000 / 120);
   });
   it('does not fabricate points before cursor entry',()=>{
     const delayed=frames.map((frame,i)=>[...frame.slice(0,2),i<30?0:1]);

@@ -1,6 +1,27 @@
 use super::*;
 use crate::video_processing::loupe::mip_pyramid::MipPyramid;
 
+impl GpuCompositor {
+    pub(super) fn prepare_frame_source(&mut self, before: [f32; 4], now: [f32; 4])
+        -> Result<wgpu::CommandEncoder> {
+        self.prepare_source_filter()?;
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Composite Encoder"),
+        });
+        self.encode_source_mask(&mut encoder)?;
+        self.encode_source_filter(&mut encoder, before, now);
+        self.prepare_detail(encoder, before, now)
+    }
+
+    pub(super) fn sampled_source(&self) -> &wgpu::Texture {
+        if let Some(pyramid) = &self.source_pyramid {
+            pyramid.texture()
+        } else if self.mask_placement.is_some() {
+            self.mask_stage.as_ref().expect("Mask stage initialized").texture()
+        } else { &self.source_texture }
+    }
+}
+
 fn sampled_level(source:[f32;2],before:[f32;4],now:[f32;4]) -> u32 {
     let footprint=(source[0] / before[2].min(now[2]))
         .max(source[1] / before[3].min(now[3]));
@@ -10,6 +31,7 @@ fn sampled_level(source:[f32;2],before:[f32;4],now:[f32;4]) -> u32 {
 
 impl GpuCompositorConfig {
     pub(crate) fn set_source_crop(&mut self,plan:crate::video_processing::source_crop::CropSampling,source:[u32;2]) {
+        self.source_crop_width = (plan.bounds[2] / source[0] as f64) as f32;
         self.source_size=[plan.decode.width,plan.decode.height];
         if self.motion_blur_enabled {
             self.source_texture_size=Some(source);

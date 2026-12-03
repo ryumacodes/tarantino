@@ -387,7 +387,7 @@ mod tests {
         })).unwrap();
         let mut config=build_gpu_config_with_webcam(&settings,&None,Some(128),Some(128));
         config.background_color=[0.0;4];config.motion_blur_enabled=false;
-        let source=vec![0u8;(config.input_width*config.input_height*4) as usize];
+        let source=vec![0u8;(config.source_size[0]*config.source_size[1]*4) as usize];
         let placeholder=RgbaImage::from_pixel(1,1,image::Rgba([255;4]));
         let mut compositor=GpuCompositor::new(config,Some(&placeholder),1.0,[1.0;3],settings.cursor_settings.as_ref()).unwrap();
         let pixels=RgbaImage::from_fn(64,64,|x,y| {
@@ -441,7 +441,7 @@ mod tests {
         })).unwrap();
         let mut config=build_gpu_config_with_webcam(&settings,&None,Some(128),Some(128));
         config.background_color=[0.0;4];config.motion_blur_enabled=false;
-        let source=vec![0u8;(config.input_width*config.input_height*4) as usize];
+        let source=vec![0u8;(config.source_size[0]*config.source_size[1]*4) as usize];
         let placeholder=RgbaImage::from_pixel(1,1,image::Rgba([255;4]));
         let mut compositor=GpuCompositor::new(config,Some(&placeholder),1.0,[1.0;3],settings.cursor_settings.as_ref()).unwrap();
         let mut images=CursorImages::default();

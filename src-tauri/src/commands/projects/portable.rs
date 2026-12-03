@@ -61,8 +61,22 @@ impl Copier<'_> {
         let target = self.destination.join(&relative);
         self.copy_file(&source, &target)?;
         if recording {
-            for (sidecar, destination) in RecordingArtifacts::new(&source).sidecar_pairs(&RecordingArtifacts::new(&target)) {
+            let files = RecordingArtifacts::new(&source);
+            let targets = RecordingArtifacts::new(&target);
+            let camera = files.project_camera();
+            for (sidecar, destination) in files.sidecar_pairs_with_camera(&targets, &camera) {
+                let sidecar = crate::recording::artifacts::resolve_mouse_sidecar(&sidecar);
                 if sidecar.try_exists().map_err(|e| e.to_string())? { self.copy_file(&sidecar, &destination)?; }
+            }
+            let legacy = camera.legacy_webcam_dir();
+            if legacy.join("webcam.webm").is_file() {
+                let dest = targets.legacy_webcam_dir();
+                fs::create_dir(&dest).map_err(|e| e.to_string())?;
+                self.copy_file(&legacy.join("webcam.webm"), &dest.join("webcam.webm"))?;
+                let metadata = legacy.join("webcam.json");
+                if metadata.try_exists().map_err(|e| e.to_string())? {
+                    self.copy_file(&metadata, &dest.join("webcam.json"))?;
+                }
             }
         }
         let stored = if self.relative {
@@ -80,10 +94,12 @@ impl Copier<'_> {
         for (key, path) in [("hasMicrophone",files.microphone()),("hasSystemAudio",files.system_audio())] {
             if state[key].as_bool()==Some(true) && !path.is_file() { return Err(format!("Missing companion: {}",path.display())); }
         }
-        if state["hasWebcam"].as_bool()==Some(true) && !files.webcam_mp4().is_file() && !files.webcam_webm().is_file() {
+        let camera = files.project_camera();
+        if state["hasWebcam"].as_bool()==Some(true) && !camera.webcam_mp4().is_file() && !camera.webcam_webm().is_file()
+            && !camera.legacy_webcam_dir().join("webcam.webm").is_file() {
             return Err("Missing camera recording.".into());
         }
-        if state["captureMode"].as_str().is_some() && !files.mouse().is_file() {
+        if state["captureMode"].as_str().is_some() && !crate::recording::artifacts::resolve_mouse_sidecar(&files.mouse()).is_file() {
             return Err("Missing mouse recording. Restore the companion file before packaging.".into());
         }
         self.asset(&mut state["videoFilePath"], true)?;
@@ -169,7 +185,7 @@ mod tests {
         }
         ProjectDocument {format:"tarantino-project".into(),version:1,state:json!({
             "videoFilePath":root.join("take.mp4"),"projectTitle":"Edited take","duration":5000,
-            "trimStart":500,"trimEnd":3500,"hasMicrophone":true,"captureMode":"window",
+            "trimStart":17.5,"trimEnd":3500.25,"hasMicrophone":true,"captureMode":"window",
             "transcripts":[{"sourceFilePath":root.join("take.mp4"),"words":[{"text":"hello"}]}],
             "masks":[{"sourceFilePath":root.join("take.mp4"),"sourceStartMs":1000,"bounds":[{"x":10,"y":20,"width":100,"height":50}]}],
             "clips":[{"sourceFilePath":root.join("take.mp4"),"sourceIn":1000,"playbackRate":2}],
@@ -182,7 +198,12 @@ mod tests {
     #[test]
     fn package_survives_move_and_removal_of_original_and_preserves_edits() {
         let root=std::env::temp_dir().join(format!("portable-{}",uuid::Uuid::new_v4()));
-        let original=fixture(&root.join("original"));
+        let mut original=fixture(&root.join("original"));
+        let legacy=root.join("original/take.sidecar");
+        fs::create_dir(&legacy).unwrap();
+        fs::write(legacy.join("webcam.webm"), b"camera footage").unwrap();
+        fs::write(legacy.join("webcam.json"), br#"{"size":0.24}"#).unwrap();
+        original.state["hasWebcam"]=json!(true);
         export(original,&root.join("package")).unwrap();
         let packed=read_project(&root.join("package").join(MANIFEST)).unwrap();
         let packed_video = packed.state["videoFilePath"].as_str().unwrap();
@@ -197,6 +218,9 @@ mod tests {
         let restored=read_project(&super::super::project_path(&projects,&id).unwrap()).unwrap();
         let video=restored.state["videoFilePath"].as_str().unwrap();
         assert_eq!(fs::read(video).unwrap(),b"take.mp4");
+        let camera = crate::video_processing::visual_effects::get_webcam_info(Path::new(video)).unwrap();
+        assert_eq!(fs::read(camera.0).unwrap(), b"camera footage");
+        assert_eq!(camera.3, 0.24);
         assert_eq!(fs::read(RecordingArtifacts::new(video).mouse()).unwrap(),b"take.mouse.json");
         assert_eq!(fs::read(RecordingArtifacts::new(video).window_mask()).unwrap(),b"take.window-mask.png");
         assert_eq!(restored.state["masks"][0]["sourceFilePath"],video);
@@ -207,13 +231,79 @@ mod tests {
         assert_eq!(restored.state["clips"][0]["sourceFilePath"],video);
         assert_eq!(restored.state["tracks"][0]["clips"][0]["sourceFilePath"],video);
         assert_eq!(restored.state["clips"][0]["playbackRate"],2);
-        assert_eq!(restored.state["trimEnd"],3500);
+        assert_eq!(restored.state["trimStart"],17.5);
+        assert_eq!(restored.state["trimEnd"],3500.25);
         assert_eq!(restored.state["zoomKeyframes"][0]["scale"],2);
         for pointer in ["/audioSettings/backgroundAudio/path","/visualSettings/customBackgroundImage"] {
             assert!(Path::new(restored.state.pointer(pointer).unwrap().as_str().unwrap()).is_file());
         }
         fs::remove_dir_all(root).unwrap();
     }
+    fn check_camera_round_trip(video: &Path) {
+        use crate::video_processing::visual_effects::get_webcam_info;
+        let original = get_webcam_info(video).unwrap().0;
+        let root = tempfile::tempdir().unwrap();
+        let package = root.path().join("camera-package");
+        let projects = root.path().join("projects");
+        let document = ProjectDocument { format:"tarantino-project".into(),version:1,state:json!({
+            "videoFilePath":video,"projectTitle":"Camera test","duration":1000,"hasWebcam":true
+        }) };
+        export(document,&package).unwrap();
+        let id = import(&projects,&package).unwrap();
+        fs::remove_dir_all(&package).unwrap();
+        let restored = read_project(&super::super::project_path(&projects,&id).unwrap()).unwrap();
+        let path = Path::new(restored.state["videoFilePath"].as_str().unwrap());
+        let copied = get_webcam_info(path).unwrap().0;
+        assert!(copied.starts_with(&projects));
+        assert_eq!(copied.extension(),original.extension());
+        assert!(fs::read(copied).unwrap() == fs::read(original).unwrap());
+    }
+
+    #[tokio::test]
+    async fn processed_pointer_track_matches_preview_and_export_after_packaging() {
+        use crate::{commands::video::read_sidecar_file,video_processing::export::resolve_mouse_events_path};
+        let root = tempfile::tempdir().unwrap();
+        let video = root.path().join("processed_take.one.mp4");
+        let direct = RecordingArtifacts::new(&video).mouse();
+        fs::write(&video,b"screen").unwrap();
+        fs::write(root.path().join("take.one.mouse.json"),"[1]").unwrap();
+        for (name,expected) in [("fallback","[1]"),("direct","[2]")] {
+            if name == "direct" { fs::write(&direct,expected).unwrap(); }
+            assert_eq!(read_sidecar_file(direct.to_string_lossy().into_owned()).await.unwrap(),expected);
+            assert_eq!(fs::read_to_string(resolve_mouse_events_path(&video)).unwrap(),expected);
+            let document = ProjectDocument {format:"tarantino-project".into(),version:1,state:json!({
+                "videoFilePath":video,"projectTitle":"Pointer track","duration":1000,"captureMode":"window"
+            })};
+            let package = root.path().join(name);
+            export(document,&package).unwrap();
+            let packed=read_project(&package.join(MANIFEST)).unwrap();
+            let packed_video=package.join(packed.state["videoFilePath"].as_str().unwrap());
+            assert_eq!(fs::read_to_string(resolve_mouse_events_path(&packed_video)).unwrap(),expected);
+        }
+    }
+
+    #[test]
+    fn processed_movie_packages_the_camera_used_in_export() {
+        let root = tempfile::tempdir().unwrap();
+        let video = root.path().join("processed_take.one.mp4");
+        fs::write(&video,b"screen").unwrap();
+        fs::write(root.path().join("processed_take.one.webcam.mp4"),b"alternate").unwrap();
+        let camera = crate::video_processing::visual_effects::get_webcam_info;
+        assert_eq!(camera(&video).unwrap().0,root.path().join("processed_take.one.webcam.mp4"));
+        check_camera_round_trip(&video);
+        // The original recording takes precedence, including its WebM over the alternate MP4.
+        fs::write(root.path().join("take.one.webcam.webm"),b"original").unwrap();
+        assert_eq!(camera(&video).unwrap().0,root.path().join("take.one.webcam.webm"));
+        check_camera_round_trip(&video);
+    }
+
+    #[test]
+    #[ignore = "requires a local recording with a linked webcam"]
+    fn package_local_camera_recording() {
+        let video = std::env::var_os("TARANTINO_PROJECT_CAMERA_RECORDING").unwrap();
+        check_camera_round_trip(Path::new(&video));
+    }
+
     #[test]
     fn failures_preserve_existing_folders_and_clean_partial_copies() {
         let root=std::env::temp_dir().join(format!("portable-{}",uuid::Uuid::new_v4()));

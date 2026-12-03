@@ -42,6 +42,7 @@ impl CameraOpacityTimeline {
         Ok(Self{frames,duration_ms})
     }
     pub fn from_frames(duration_ms:u64, frames:Vec<CameraOpacity>) -> Self { Self {frames,duration_ms} }
+    pub fn into_frames(self) -> Vec<CameraOpacity> { self.frames }
     /// Outside the recorded range there is no visible camera. Sampling is read-only.
     pub fn sample(&self,source_ms:f64)->CameraOpacity {
         if source_ms.is_finite() && source_ms>=0.0 && source_ms < self.duration_ms as f64 {

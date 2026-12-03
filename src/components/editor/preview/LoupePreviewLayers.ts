@@ -15,6 +15,10 @@ export class LoupePreviewLayers {
     this.sceneLayers = new LoupeSceneLayers(width, height);
   }
 
+  matchesSize(width: number, height: number) {
+    return this.sceneLayers.foreground.width === width && this.sceneLayers.foreground.height === height;
+  }
+
   capture(renderer: WebGLRenderer, scene: Scene, camera: Camera,
     width: number, height: number, cursorUniforms: Map<string, Uniform> | null, cameraSource?: CameraPreviewSource) {
     this.sceneLayers.setSize(width, height);

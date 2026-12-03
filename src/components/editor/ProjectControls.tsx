@@ -53,17 +53,14 @@ export default function ProjectControls({ disabled }: { disabled: boolean }) {
   }, [save]);
   useEffect(() => {
     let disposed = false;
-    let allowClose = false;
     let cleanup: (() => void) | undefined;
     const window = getCurrentWindow();
     window.onCloseRequested(async event => {
-      if (allowClose) return;
       event.preventDefault();
       try {
         if (await save(false)) {
           await invoke('show_capture_bar');
-          allowClose = true;
-          await window.close();
+          await window.destroy();
         } else setStatus('Please wait for loading or saving before closing.');
       } catch (error) { setStatus(`Could not save before closing: ${String(error)}`); }
     }).then(unlisten => { if (disposed) unlisten(); else cleanup = unlisten; })

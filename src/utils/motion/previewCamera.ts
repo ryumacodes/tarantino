@@ -10,6 +10,16 @@ export interface PreviewCameraPose {
   view: SourceCrop;
 }
 
+type ProjectionPose = Pick<PreviewCameraPose, 'scale' | 'scaleY' | 'offsetX' | 'offsetY'>;
+
+export function cursorScreenUV(x: number, y: number, pose: ProjectionPose,
+  layout: { planeWidth: number; planeHeight: number; viewportWidth: number; viewportHeight: number }) {
+  return {
+    u: 0.5 + ((x - 0.5) * layout.planeWidth * pose.scale + pose.offsetX) / layout.viewportWidth,
+    v: 0.5 + ((0.5 - y) * layout.planeHeight * (pose.scaleY ?? pose.scale) + pose.offsetY) / layout.viewportHeight,
+  };
+}
+
 export function previewCameraFramePose(frame: CameraFrame, windowMode: boolean,
   planeWidth: number, planeHeight: number): PreviewCameraPose {
   const [scale,centerX,centerY,x,y,width,height] = frame;

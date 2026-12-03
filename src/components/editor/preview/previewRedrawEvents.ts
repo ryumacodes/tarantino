@@ -9,9 +9,10 @@ export function subscribePreviewRedraw(invalidate: (frames?: number) => void) {
 type FrameSource = EventTarget & Partial<Pick<HTMLVideoElement,
   'paused' | 'requestVideoFrameCallback' | 'cancelVideoFrameCallback'>>;
 
-export function observeDecodedFrame(video: FrameSource, refresh: () => void) {
+export function observeDecodedFrame(video: FrameSource, refresh: () => void, picture?: (sourceMs: number) => void) {
   let frame: number | undefined;
-  const decoded = () => {
+  const decoded: VideoFrameRequestCallback = (_now, metadata) => {
+    picture?.(metadata.mediaTime * 1000);
     // A seek event can precede the compositor receiving the new frame.
     if (video.paused) refresh();
     frame = video.requestVideoFrameCallback!(decoded);

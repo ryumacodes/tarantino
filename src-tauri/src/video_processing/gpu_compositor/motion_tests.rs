@@ -9,7 +9,7 @@ fn explicit_camera_rectangle_reaches_export_pixels() {
     })).unwrap();
     let mut config=build_gpu_config_with_webcam(&settings,&None,Some(128),Some(128));
     config.motion_blur_enabled=false;
-    let source=[255u8;4].repeat((config.input_width*config.input_height) as usize);
+    let source=[255u8;4].repeat((config.source_size[0]*config.source_size[1]) as usize);
     let mut compositor=GpuCompositor::new(config,None,1.0,[1.0;3],None).unwrap();
     let camera=ZoomFrameState {scale:3.0,center_x:0.9,center_y:0.9,
         rect:Some([0.125,0.25,0.5,0.25])};
@@ -35,7 +35,7 @@ fn window_zoom_blur_reaches_export_and_resets_at_cuts() {
     config.motion_blur_enabled=true;
     config.motion_blur_pan_intensity=0.0;
     config.motion_blur_zoom_intensity=1.0;
-    let (w,h)=(config.input_width,config.input_height);
+    let [w,h]=config.source_size;
     let source:Vec<u8>=(0..h).flat_map(|y|(0..w).flat_map(move |x| {
         let c=if (x+y)%2==0 {0} else {255};[c,255-c,80,255]
     })).collect();
@@ -63,7 +63,7 @@ fn moving_window_edges_have_temporal_coverage_and_keep_straight_color() {
     let mut config=build_gpu_config_with_webcam(&settings,&None,Some(128),Some(128));
     config.window_mode=true;config.background_color=[0.0;4];
     config.motion_blur_enabled=true;config.motion_blur_pan_intensity=1.0;config.motion_blur_zoom_intensity=1.0;
-    let source=[255u8,255,255,255].repeat((config.input_width*config.input_height) as usize);
+    let source=[255u8,255,255,255].repeat((config.source_size[0]*config.source_size[1]) as usize);
     let mut compositor=GpuCompositor::new(config,None,1.0,[1.0;3],None).unwrap();
     for (from,to) in [(0.3,0.7),(0.7,0.3)] {
         let before=ZoomFrameState { rect: None,scale:1.4,center_x:from,center_y:0.5};
@@ -98,10 +98,10 @@ fn temporal_shadow_follows_segment_geometry_without_double_composition() {
     config.window_mode=true;config.background_color=[0.0;4];
     config.shadow_enabled=true;config.shadow_blur=8.0;config.shadow_intensity=0.65;config.shadow_offset_y=20.0;
     config.motion_blur_enabled=true;config.motion_blur_pan_intensity=1.0;config.motion_blur_zoom_intensity=1.0;
-    assert_eq!((config.input_width,config.input_height),(64,64));
+    assert_eq!((config.input_width,config.input_height),(64.0,64.0));
     assert!(64.0+config.input_height as f64*1.4/2.0<118.0);
-    let source=vec![0u8;(config.input_width*config.input_height*4) as usize];
-    let opaque=[255u8,255,255,255].repeat((config.input_width*config.input_height) as usize);
+    let source=vec![0u8;(config.source_size[0]*config.source_size[1]*4) as usize];
+    let opaque=[255u8,255,255,255].repeat((config.source_size[0]*config.source_size[1]) as usize);
     let mut compositor=GpuCompositor::new(config,None,1.0,[1.0;3],None).unwrap();
     let before=ZoomFrameState { rect: None,scale:1.4,center_x:0.3,center_y:0.5};
     let middle=ZoomFrameState { rect: None,scale:1.4,center_x:0.5,center_y:0.5};
@@ -137,7 +137,7 @@ fn display_pan_samples_the_trailing_camera_without_blurring_the_frame() {
         "visual_settings":{"padding":12.5,"corner_radius":0,"shadow_enabled":false}
     })).unwrap();
     let mut config=build_gpu_config_with_webcam(&settings,&None,Some(128),Some(128));
-    assert_eq!((config.input_width,config.input_height),(128,128));
+    assert_eq!((config.input_width,config.input_height),(128.0,128.0));
     config.background_color=[0.0;4];config.motion_blur_enabled=true;
     config.motion_blur_pan_intensity=0.2;config.motion_blur_zoom_intensity=0.0;
     let source:Vec<u8>=(0..128).flat_map(|_|(0..128).flat_map(|x|[x*2,0,0,255])).collect();
@@ -175,9 +175,11 @@ fn display_pan_samples_the_trailing_camera_without_blurring_the_frame() {
     compositor.reset_motion_history();
     compositor.composite_frame(&stripes,&before,None).unwrap();
     let subtle=compositor.composite_frame(&stripes,&slow,None).unwrap();
-    // Half a display pixel of travel: sample source u=.309, between texels 39 and 40.
+    // At 2× the output pixel center adds a quarter source texel.
+    let texel = 0.309_f32 * 128.0 + 0.25 - 0.5;
+    let expected_red = ((40.0 - texel) * 255.0).round() as i32;
     for y in 80..88 {
-        assert!((subtle[(y*160+80)*4] as i32-242).abs()<=1,"slow pan must not carry a dither grid");
+        assert!((subtle[(y*160+80)*4] as i32-expected_red).abs()<=1,"slow pan must not carry a dither grid");
     }
 }
 
@@ -197,8 +199,8 @@ fn screen_motion_filters_between_taps_and_restores_static_detail() {
         config.motion_blur_enabled=true;config.motion_blur_pan_intensity=1.0;
         config.motion_blur_zoom_intensity=0.0;
         let mut compositor=GpuCompositor::new(config,None,1.0,[1.0;3],None).unwrap();
-        let before=ZoomFrameState{rect:Some([-1.00390625,-1.00390625,4.0,4.0]),scale:4.0,center_x:0.3759765625,center_y:0.3759765625};
-        let now=ZoomFrameState{rect:Some([-2.00390625,-1.00390625,4.0,4.0]),center_x:0.6259765625,..before.clone()};
+        let before=ZoomFrameState{rect:Some([-1.0,-1.0,4.0,4.0]),scale:4.0,center_x:0.375,center_y:0.375};
+        let now=ZoomFrameState{rect:Some([-2.0,-1.0,4.0,4.0]),center_x:0.625,..before.clone()};
         let still=compositor.composite_frame(&source,&now,None).unwrap();
         compositor.reset_motion_history();
         compositor.composite_frame(&source,&before,None).unwrap();
